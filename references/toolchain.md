@@ -1,84 +1,85 @@
-# 工具链、配置与边界
+# 运行工具链、外部依赖与模型安装
 
-实际可用性以每次 `doctor`、依赖检查和代表图运行验证为准。本技能不捆绑商业软件、模型权重或用户照片。
+本技能的核心流水线是确定性的本地算法（色彩/精修/语义分割/修复/元数据），不依赖云端 API 额度，也不强制需要 Photoshop 或像素蛋糕 GUI 才能工作。所有路径通过**环境变量或仓库外的 JSON 配置文件**解析，开源代码内不含任何个人绝对路径。
 
-## 路径配置
+## 一、运行路径解析（`runtime_config.py`）
 
-公开版通过 `scripts/runtime_config.py` 读取环境变量；未配置时使用用户目录下的 `.photo-grade-retouch` 或系统 `PATH`。
+优先级：**环境变量 > 外部 JSON 配置文件 > 系统默认路径 / PATH 查找**。
 
-| 环境变量 | 用途 |
-|---|---|
-| `PHOTO_TOOL_HOME` | 模型、临时文件和任务工具的公共根目录 |
-| `DARKTABLE_CLI` | `darktable-cli` 可执行文件，用于 RAW 解码 |
-| `EXIFTOOL` | ExifTool 可执行文件，用于元数据继承与重读 |
-| `COMFYUI_ROOT` | 可选 ComfyUI 根目录 |
-| `COMFYUI_PYTHON` | ComfyUI 自己的 Python，避免依赖冲突 |
-| `COMFYUI_USER_DIRECTORY` | ComfyUI 用户目录 |
-| `PHOTOSHOP_EXE` / `LIGHTROOM_EXE` | 可选人工工具盘点，不是默认自动批处理依赖 |
+外部配置文件位置（**永远在仓库/技能目录之外，绝不提交进 Git**）：
+- 环境变量 `PHOTO_CONFIG` 指定路径；
+- Windows 默认：`%LOCALAPPDATA%\PhotoGradeRetouch\config.json`；
+- macOS / Linux 默认：`~/.config/photo-grade-retouch/config.json`。
 
-Windows PowerShell 示例：
-
-```powershell
-$env:PHOTO_TOOL_HOME = "D:\PhotoTools"
-$env:DARKTABLE_CLI = "D:\PhotoTools\darktable\bin\darktable-cli.exe"
-$env:EXIFTOOL = "D:\PhotoTools\exiftool\exiftool.exe"
-python scripts\photo_workflow.py doctor
+配置文件示例（按需填写，不需要的项可省略）：
+```json
+{
+  "tool_home": "/path/to/photo-tool-home",
+  "python_exe": "/path/to/python",
+  "darktable_cli": "/usr/bin/darktable-cli",
+  "exiftool": "/usr/bin/exiftool",
+  "comfyui_root": "/path/to/ComfyUI",
+  "photoshop_exe": "/Applications/Adobe Photoshop 2025/Adobe Photoshop 2025.app/Contents/MacOS/Adobe Photoshop",
+  "lightroom_exe": "/path/to/Lightroom"
+}
 ```
 
-## 工具角色
+常用环境变量与默认值：
+| 用途 | 环境变量 | config.json 键 | 默认/查找规则 |
+|---|---|---|---|
+| 配置入口 | `PHOTO_CONFIG` | — | 见上方 OS 默认路径 |
+| 工具与模型根目录 `TOOL_HOME` | `PHOTO_TOOL_HOME` | `tool_home` | `~/.photo-grade-retouch`（模型在 `TOOL_HOME/models`，MediaPipe 模型在 `TOOL_HOME/models/mediapipe`） |
+| 本技能 Python | `PHOTO_PYTHON` | `python_exe` | `sys.executable`（当前运行解释器） |
+| ExifTool | `PHOTO_EXIFTOOL` 或 `EXIFTOOL` | `exiftool` | PATH 中的 `exiftool`；Windows `C:\Program Files\ExifTool\exiftool.exe`；`TOOL_HOME/exiftool/exiftool.exe` 等 |
+| darktable CLI | `PHOTO_DARKTABLE` 或 `DARKTABLE_CLI` | `darktable_cli` | PATH 中 `darktable-cli`；Windows `C:\Program Files\darktable\bin\darktable-cli.exe`；macOS `/opt/homebrew/bin/darktable-cli` 等 |
+| ComfyUI 目录 | `PHOTO_COMFYUI_ROOT` 或 `COMFYUI_ROOT` | `comfyui_root` | `TOOL_HOME/ComfyUI` |
+| Photoshop | `PHOTO_PHOTOSHOP` 或 `PHOTOSHOP_EXE` | `photoshop_exe` | Windows 自动搜 `C:\Program Files\Adobe\Adobe Photoshop*` |
+| Lightroom Classic | `PHOTO_LIGHTROOM` 或 `LIGHTROOM_EXE` | `lightroom_exe` | Windows 自动搜 `C:\Program Files\Adobe\Adobe Lightroom Classic*` |
+| HuggingFace 镜像端点 | `HF_ENDPOINT` | — | 默认 `https://huggingface.co`；下载器官方源失败会自动尝试 `https://hf-mirror.com` 镜像 |
 
-| 工具 | 当前角色与限制 |
-|---|---|
-| darktable | RAW 主解码入口；默认禁用 OpenCL，以稳定性优先 |
-| ExifTool | EXIF/GPS/MakerNotes/ICC 继承、成片重读和逐标签核验 |
-| MediaPipe Tasks + OpenCV | 默认人脸关键点、整图及人脸局部分区、保守人像处理 |
-| Grounding DINO + SAM2 | 开放词汇候选检测和蒙版细化；候选框及蒙版必须人工审核 |
-| Big-LaMa / IOPaint 模型 | 仅清除审核蒙版内的路人和杂物 |
-| ComfyUI | 可选的复杂局部生成式补全，不整图重画，不默认启用 |
-| Photoshop / Lightroom / Capture One | 可选人工处理工具，不宣称已自动调用 |
-| 像素蛋糕 / 冰淇淋 AI 修图 | 仅作功能参考或经用户确认的人工辅助，不是默认依赖 |
-| Sapiens2 Seg / Normal | 仅公开图研究；因官方许可中的生物特征处理限制，禁止用于真实照片生产 |
+## 二、安装顺序（新机器开箱）
 
-## 默认处理链
+1. **Python 版本**：推荐 Python 3.11 或 3.12（MediaPipe Tasks、NumPy 2、OpenCV、PyTorch 均有成熟轮子）。
+2. **核心依赖（无 PyTorch 也可调色/精修/EXIF/跑离线单测）**：
+   ```bash
+   pip install -r requirements.txt
+   ```
+   包含 `numpy`、`opencv-python-headless`、`Pillow`、`tifffile`、`mediapipe`、`requests`、`psutil`。
+3. **RAW 解码（处理 NEF/CR3/ARW 等相机原片需要）**：安装 [darktable](https://www.darktable.org/)（免费开源）。
+   - 本技能用 `darktable-cli` 将 RAW 解码为中间 TIFF，传入参数包含 `--disable-opencl` 与 `--apply-custom-presets false`，避免 OpenCL 驱动崩溃与 darktable 自动套用用户本地风格预设污染色彩基准。
+4. **完整 EXIF 保留（必须）**：安装 [ExifTool](https://exiftool.org/)。
+   - Ubuntu/Debian：`sudo apt-get install libimage-exiftool-perl`；macOS：`brew install exiftool`；Windows 可解压官方 `exiftool-xx.zip` 包。
+   - **Windows 重要提示**：官方 Windows 包中 `exiftool.exe` 依赖同目录下的 `exiftool_files`（含 `perl532.dll` 等），**不要从其他工作目录直接用 shell 裸调 `exiftool.exe` 绝对路径**，务必通过本技能的 `metadata_engine`（其 `run_exiftool` / `_exiftool_env` 会把 exe 所在目录和 `exiftool_files` 加入 `PATH` 并清理 `PERL5LIB` 后调用）来运行。
+5. **模型权重下载**（下载到 `TOOL_HOME/models` 下，带官方 pin 版本与 SHA256/MD5 校验，下载工具在 `download_utils.py`，清单在 `model_manifest.py`）：
+   ```bash
+   python scripts/prepare_models.py --target mediapipe
+   python scripts/prepare_models.py --target all
+   python scripts/prepare_models.py --target verify
+   ```
+   - `--target mediapipe`：只下载 MediaPipe 模型（体积小，~25MB，够做人像精修、人脸/姿态与自拍多类语义分割、区域调色）。
+   - `--target all`（默认）：下载 MediaPipe + Big-LaMa 修复模型 + GroundingDINO/SAM2.1 检测分割权重（后两者较大，约数 GB）。
+6. **重 ML 依赖（只有用 GroundingDINO/SAM 自动检测路人框、Big-LaMa 大模型修复或 HuggingFace 模型时才需要）**：
+   ```bash
+   # 先按显卡情况安装合适 PyTorch（CUDA 版从 pytorch.org 官方 index-url 装）
+   pip install torch torchvision
+   pip install -r requirements-ml.txt
+   ```
+   若机器未装 torch 或仅有 CPU 小显存：
+   - 背景路人清理仍可用**人工/Agent 绘制的精确蒙版 PNG**（写入 `job.json` 的 `mask_path`），`lama_engine` 使用 Big-LaMa 需要 torch（`lama_engine.py` 在 torch 可用时执行 `big-lama.pt` 推理）。
+   - 也可用本机已装的 ComfyUI（若配置 `comfyui_root`）作为扩展推理环境，但以当前 `lama_engine` / `mask_engine` 实际代码路径为准；先用 `python scripts/photo_workflow.py doctor` 检查实际可用组件。
 
-`RAW 解码（如需） → 全组看图与场景分组 → 机器/视觉分析并封存 → 联网参考（如要求） → 方案设计与真实代表图效果图 → 实际交付全部方案对应效果图并记录 → 用户选择/反馈 → 审核清理蒙版 → 授权 → 局部清理 → 专业分区精修 → 全局+区域调色 → EXIF/ICC 继承与逐标签核验 → 身份、色彩和视觉质检`
+## 三、本机可选商业工具与开源模型的定位（能力边界透明）
 
-- `design_workflow.py`：机器分析、视觉分析校验、场景组覆盖、摘要封存和方案设计门禁。
-- `region_color_engine.py`：主体曝光、区域调色、肤色保护、方案差异和色彩体积检查。
-- `photo_workflow.py`：预览、效果图清单、交付确认、批准、批量与最终报告；预览和批量共用覆盖规则。
-- `preview-manifest.json`：绑定方案、场景组、效果图及哈希；未实际交付、图片损坏或方案变化会锁定后续步骤。
-- 新流程对参数未识别、所有配置区域失效、方案过于相似和确认后分析变化均显式失败，不能静默降级。
+- **MediaPipe（Apache-2.0）**：`face_landmarker.task`（478 点人脸关键点）、`pose_landmarker_lite.task`（人体姿态）、`selfie_multiclass_256x256.tflite`（自拍多类：背景/头发/身体皮肤/五官/衣物等）、`hair_segmenter.tflite`（头发精细分割）。负责提供**语义分区蒙版**，所有皮肤、眼白、头发、衣物像素运算都作用在原图真实像素上，不生成假脸。
+- **Big-LaMa（`big-lama.pt`，约 205MB）**：成熟的大掩码图像修复模型，擅长背景路人移除后的墙面/沙滩/植被/地面连续纹理补全。模型权重基于 LaMa（Sanster 开源分发包）；注意 LaMa 训练数据 Places2 的原始许可声明偏研究/非商业场景，**商业客片交付前请自行评估许可或获取商业授权**（详见 `NOTICE.md`）。
+- **GroundingDINO (`IDEA-Research/grounding-dino-tiny`, Apache-2.0) + SAM2.1 (`facebook/sam2.1-hiera-base-plus`, Meta SAM2 许可)**：用于 `mask_engine.py detect` 根据文字提示定位背景路人/瓶子/电线杆等候选框并精细分割成蒙版。自动框选结果**必须经过人眼查看 `masks/<id>-review.jpg` 确认**，不能直接无审查喂给清理。
+- **Sapiens2（Meta 研究许可）**：仅允许研究/评估实验（`allow_restricted_research` 内部研究开关，且**严格 v2 生产任务的 JSON 配置里禁止写 `allow_restricted_research` 或任何 `_` 开头的内部键**，写了直接报错）。默认精修不使用 Sapiens2，只用许可清晰的 MediaPipe。
+- **Photoshop / Lightroom Classic**：用户若已购买安装，可通过配置路径在特定环节调用（如 Photoshop 手动精修个别高难穿帮、Lightroom Classic 人工精调），但**不是本技能默认自动流水线的硬依赖**，也不应为了绕门禁把任务甩给不可控 GUI 自动化后声称走了本流程。
+- **像素蛋糕 / 冰淇淋 AI 等商业 AI 修图软件**：
+  - 它们的优势是整脸/五官/发丝神经修饰能力强；但普遍需要会员授权、GUI 交互或专有积分，且很多“一键导出”会重压缩丢失 MakerNotes/GPS 等 EXIF，直接导出也容易改变人物五官身份特征。
+  - 在本技能中的正确角色：可作为用户本机已有的**辅助对比参考**或用户明确指定时的补充工具；本技能自身固化的“专业精修引擎”采用**原图像素上的分区光影/纹理/色彩处理**，满足默认几何全 0、EXIF 完整保留、可批量可复现的要求。
+  - 若用户明确要求把某几张交像素蛋糕精修，也必须先征得其确认，并在修完后用 `metadata_engine.preserve_metadata` 把原始 EXIF 回写并逐项校验，不能丢掉相机原始信息。
 
-## 验证范围
-
-- `design_self_test.py` 使用公开人像与三类合成题材，覆盖分析锁、场景设计、区域执行、主体曝光、逐方案/逐场景效果图、交付门禁、批准、批量及元数据。
-- `professional_self_test.py` 检查专业精修真实执行、MediaPipe 生产选择、身份/纹理/语义门禁和未确认出片锁；不会批量出用户成片。
-- `self_test.py` 保留 v1 基础兼容回归。
-- 合成题材和公开小图只能证明相应功能通过，不能证明所有真实题材无需预览即可达到相同美学效果；每种新素材仍需代表图效果图和用户确认。
-
-## 稳定性与隐私
-
-- 原图只读；真实照片不默认上传云端或商业服务。
-- ComfyUI 只绑定 `127.0.0.1`，不要开放到公网；不要重复启动已有实例。
-- 模型下载到 `${PHOTO_TOOL_HOME}/models`，固定版本并校验哈希；校验不通过不得加载。
-- 蒙版外像素保持原图；清除范围、脸部身份、背景直线、衣物与发丝边缘必须复核。
-- 最终文件必须通过 ExifTool 继承并重读元数据；源文件没有的字段如实报告，不能伪造“完整”。
-- 同一时间只运行一个 GPU 重任务；低置信检测、异常身份变化、颜色或曝光失败必须返工或报告。
-
-## 开源来源
-
-- ExifTool：https://exiftool.org/
-- darktable：https://github.com/darktable-org/darktable
-- darktable CLI：https://docs.darktable.org/usermanual/4.8/en/special-topics/program-invocation/darktable-cli/
-- IOPaint：https://github.com/Sanster/IOPaint
-- Grounding DINO：https://huggingface.co/IDEA-Research/grounding-dino-tiny
-- SAM2.1 Base+：https://huggingface.co/facebook/sam2.1-hiera-base-plus
-- MediaPipe SelfieMulticlass 模型卡（Apache-2.0）：https://storage.googleapis.com/mediapipe-assets/Model%20Card%20Multiclass%20Segmentation.pdf
-- MediaPipe SelfieMulticlass：https://developers.google.cn/mediapipe/solutions/vision/image_segmenter
-- Sapiens2 29 类分割（仅研究）：https://huggingface.co/facebook/sapiens2-seg-0.4b
-- Sapiens2 License：https://github.com/facebookresearch/sapiens2/blob/main/LICENSE.md
-- Sapiens2 表面法线（仅研究）：https://huggingface.co/facebook/sapiens2-normal-0.4b
-- 像素蛋糕功能参考：https://www.pixcakeai.com/guide/233147
-- 冰淇淋 AI 修图功能参考：https://www.iceai.cc/index
-
-第三方工具、模型和内容许可证归各自权利人；本仓库的 MIT 许可证只覆盖本仓库原创代码与文档，不重新许可这些第三方项目、模型、商标或用户素材。
+## 四、常见自检命令
+- 环境与依赖检查：`python scripts/photo_workflow.py doctor`
+- 离线单元测试（CI 可跑，不需要 torch 和模型文件）：`python scripts/unit_self_test.py`

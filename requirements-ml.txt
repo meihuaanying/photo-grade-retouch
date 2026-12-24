@@ -1,0 +1,8 @@
+# Optional heavy ML dependencies for GroundingDINO/SAM cleanup detection and big LaMa inpainting.
+# Install PyTorch matching your CUDA/CPU environment first, e.g.:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+#   pip install -r requirements-ml.txt
+# CPU-only users may install plain torch/torchvision from PyPI instead.
+torch>=2.2
+torchvision>=0.17
+transformers>=4.40

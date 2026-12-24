@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Start and verify the existing local ComfyUI service without opening it to the LAN."""
+"""Start and verify the local ComfyUI service bound to 127.0.0.1 only (cross-platform)."""
 from __future__ import annotations
 
 import argparse
@@ -12,8 +12,7 @@ from pathlib import Path
 
 import psutil
 
-from runtime_config import COMFY_PYTHON, COMFY_ROOT as ROOT, COMFY_USER_DIRECTORY, TOOL_HOME
-PYTHON = COMFY_PYTHON
+from runtime_config import COMFY_PYTHON, COMFY_ROOT, COMFY_USER_DIRECTORY, TOOL_HOME
 
 PID_FILE = TOOL_HOME / "comfy-server.pid"
 
@@ -31,17 +30,33 @@ def start() -> None:
         return
     except Exception:
         pass
+    if not (COMFY_ROOT / "main.py").is_file():
+        raise RuntimeError(f"ComfyUI main.py not found in {COMFY_ROOT}; set comfyui_root in local config or PHOTO_COMFYUI_ROOT")
+    if not COMFY_PYTHON.is_file():
+        raise RuntimeError(f"ComfyUI Python not found: {COMFY_PYTHON}; set comfyui_python in local config or PHOTO_COMFYUI_PYTHON")
     TOOL_HOME.mkdir(parents=True, exist_ok=True)
     command = [
-        str(PYTHON), str(ROOT / "main.py"), "--listen", "127.0.0.1", "--port", "8188",
-        "--disable-auto-launch", "--extra-model-paths-config", str(ROOT / "extra_model_paths.yaml"),
-        "--user-directory", str(COMFY_USER_DIRECTORY),
+        str(COMFY_PYTHON), str(COMFY_ROOT / "main.py"), "--listen", "127.0.0.1", "--port", "8188",
+        "--disable-auto-launch",
         "--output-directory", str(TOOL_HOME / "comfy-output"), "--temp-directory", str(TOOL_HOME / "comfy-temp"),
         "--offline", "--disable-manager-ui", "--disable-partner-nodes",
     ]
-    flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW
+    extra_paths = COMFY_ROOT / "extra_model_paths.yaml"
+    if extra_paths.is_file():
+        command.extend(["--extra-model-paths-config", str(extra_paths)])
+    if COMFY_USER_DIRECTORY:
+        command.extend(["--user-directory", str(COMFY_USER_DIRECTORY)])
+
+    popen_kwargs: dict = {"cwd": str(COMFY_ROOT), "stdin": subprocess.DEVNULL, "close_fds": True}
+    if os.name == "nt":
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW
+        popen_kwargs["creationflags"] = flags
+    else:
+        popen_kwargs["start_new_session"] = True
     with (TOOL_HOME / "comfy-server.log").open("ab") as stdout, (TOOL_HOME / "comfy-server-error.log").open("ab") as stderr:
-        process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, creationflags=flags, close_fds=True)
+        popen_kwargs["stdout"] = stdout
+        popen_kwargs["stderr"] = stderr
+        process = subprocess.Popen(command, **popen_kwargs)
     PID_FILE.write_text(str(process.pid), encoding="ascii")
     for _ in range(120):
         if process.poll() is not None:
@@ -63,7 +78,7 @@ def stop() -> None:
     try:
         process = psutil.Process(pid)
         executable = Path(process.exe()).resolve()
-        if executable != PYTHON.resolve():
+        if executable != COMFY_PYTHON.resolve():
             raise RuntimeError("PID does not belong to the expected ComfyUI Python; refusing to stop it")
         process.terminate()
         process.wait(timeout=20)

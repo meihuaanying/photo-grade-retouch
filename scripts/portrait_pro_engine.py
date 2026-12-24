@@ -32,8 +32,7 @@ from retouch_engine import (
     slim_body,
 )
 
-from runtime_config import TOOL_HOME
-MODEL_ROOT = TOOL_HOME / "models"
+from runtime_config import MODEL_HOME as MODEL_ROOT, TOOL_HOME
 SAPIENS_SEG = MODEL_ROOT / "sapiens2-seg-0.4b"
 SAPIENS_NORMAL = MODEL_ROOT / "sapiens2-normal-0.4b"
 MEDIAPIPE_MULTI = MODEL_ROOT / "mediapipe" / "selfie_multiclass_256x256.tflite"
@@ -73,10 +72,10 @@ PRO_DEFAULTS: dict[str, Any] = {
     "cloth_finish": 0.18,
     "body_skin_finish": 0.22,
     "background_finish": 0.0,
-    "face_slim": 0.24,
-    "nose_slim": 0.14,
+    "face_slim": 0.0,
+    "nose_slim": 0.0,
     "eye_enlarge": 0.0,
-    "body_slim": 0.12,
+    "body_slim": 0.0,
     "normal_relight": 0.0,
     "identity_guard": 1.0,
 }
@@ -365,8 +364,11 @@ def _mp_segmenter(kind: str):
     from mediapipe.tasks.python import vision
 
     model = MEDIAPIPE_MULTI if kind == "multi" else MEDIAPIPE_HAIR
-    if not model.is_file():
-        raise FileNotFoundError(model)
+    from download_utils import verify_file
+    from model_manifest import MEDIAPIPE_MODELS
+    spec = MEDIAPIPE_MODELS[model.name]
+    if not verify_file(model, size=spec["size"], sha256=spec["sha256"]):
+        raise FileNotFoundError(f"MediaPipe model missing or hash mismatch: {model}; run prepare_models.py --target mediapipe")
     options = vision.ImageSegmenterOptions(
         base_options=mp_python.BaseOptions(model_asset_path=str(model)),
         running_mode=vision.RunningMode.IMAGE,
@@ -467,6 +469,8 @@ def understand(rgb: np.ndarray, faces, poses, requested: str = "auto", use_norma
             except Exception as exc:
                 warnings.append(f"normal_fallback: {exc}")
         return Understanding(labels, "sapiens2-0.4b-research-only", crop_box, normals, warnings)
+    if requested not in {"auto", "mediapipe", "sapiens2"}:
+        raise ValueError(f"Unsupported semantic backend: {requested!r}")
     if requested in {"auto", "mediapipe"}:
         try:
             labels, extra, details = _mp_labels(rgb, [_face_box(face) for face in faces])
@@ -584,8 +588,8 @@ def _skin_finish(crop: np.ndarray, skin: np.ndarray, features: dict[str, np.ndar
         lab[..., 1] += under_mask * ue * red_deficit * 0.22
 
     toned = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
-    alpha = skin[..., None]
-    crop = crop * (1 - alpha) + toned * alpha
+    # Lab edits (chroma evening, brightness, dodge/burn, under-eye) already include skin/under-eye masks.
+    crop = np.clip(toned, 0, 1)
 
     # Restore fine texture if the processing chain removed too much.  Never add synthetic pores.
     after_detail = crop - cv2.GaussianBlur(crop, (0, 0), max(0.65, 0.85 * scale))
@@ -613,20 +617,34 @@ def _feature_finish(crop: np.ndarray, points, offset, config) -> tuple[np.ndarra
     masks = _face_feature_masks(crop.shape[:2], local)
     scale = max(crop.shape[:2]) / 720.0
     amount = min(config["feature_clarity"], 0.7)
+    # 1) Clarity sharpening with a single mask application.
     detail = crop - cv2.GaussianBlur(crop, (0, 0), max(0.45, 0.65 * scale))
     clarity_mask = np.maximum.reduce([_soft(masks[k], 0.6 * scale) for k in ("eyes", "brows", "lips")])
-    crop = np.clip(crop + detail * (clarity_mask * amount * 0.38)[..., None], 0, 1)
-    lab = cv2.cvtColor(crop, cv2.COLOR_RGB2LAB)
+    target = np.clip(crop + detail * (amount * 0.38), 0, 1)
+    crop = crop * (1 - clarity_mask[..., None]) + target * clarity_mask[..., None]
+
+    # 2) Eye-white de-yellowing in OpenCV float32 Lab (L in 0..100, neutral a/b == 0, NOT uint8's 128).
+    #    Subtract only positive yellow excess (b* > 0) inside the sclera: neutral eye whites have
+    #    yellow_excess == 0, so they can never be pushed blue.
+    lab = cv2.cvtColor(np.clip(crop, 0, 1), cv2.COLOR_RGB2LAB)
     iris = masks["left_iris"] | masks["right_iris"]
-    whites = ((masks["eyes"] > 0) & (iris == 0) & (lab[..., 0] > 35)).astype(np.uint8)
-    whites = _soft(whites, 0.45 * scale)
-    # Subtle de-yellowing and lift, never pure white.
-    lab[..., 2] -= (lab[..., 2] - 128.0) * whites * amount * 0.07
-    lab[..., 0] += whites * amount * 0.65
-    enhanced = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
-    eye_alpha = np.clip(whites + _soft(masks["lips"], 0.5) * 0.12, 0, 1)[..., None]
-    crop = crop * (1 - eye_alpha) + enhanced * eye_alpha
-    return crop, {"feature_clarity": amount, "eye_white_pixels": int((whites > 0.4).sum())}
+    whites = ((masks["eyes"] > 0) & (iris == 0) & (lab[..., 0] > 35)).astype(np.float32)
+    whites = _soft(whites, max(0.35, 0.45 * scale))
+    yellow_before = np.maximum(lab[..., 2], 0.0)
+    reduce_factor = min(1.0, amount * 0.55)
+    lab[..., 2] -= yellow_before * whites * reduce_factor
+    lab[..., 0] += whites * amount * 3.0
+    enhanced = np.clip(cv2.cvtColor(lab, cv2.COLOR_LAB2RGB), 0, 1)
+    # All Lab deltas are already masked by whites; do not multiply by whites a second time.
+    crop = enhanced
+    yellow_after = np.maximum(cv2.cvtColor(crop, cv2.COLOR_RGB2LAB)[..., 2], 0.0)
+    sclera_core = whites > 0.6
+    mean_yellow_reduction = float(np.mean((yellow_before - yellow_after)[sclera_core])) if sclera_core.any() else 0.0
+    return crop, {
+        "feature_clarity": amount,
+        "eye_white_pixels": int((whites > 0.4).sum()),
+        "sclera_mean_yellow_reduction": round(mean_yellow_reduction, 4),
+    }
 
 
 def _masked_region_finish(rgb: np.ndarray, mask: np.ndarray, kind: str, amount: float) -> tuple[np.ndarray, dict[str, Any]]:
@@ -747,12 +765,74 @@ def _debug_understanding(rgb: np.ndarray, understanding: Understanding, director
         cv2.imencode(".jpg", normal)[1].tofile(root / "06-表面法线.jpg")
 
 
-def retouch_professional(rgb: np.ndarray, overrides: dict[str, Any] | None = None) -> tuple[np.ndarray, dict[str, Any]]:
+def retouch_professional(
+    rgb: np.ndarray,
+    overrides: dict[str, Any] | None = None,
+    *,
+    allow_restricted_research: bool = False,
+    debug_dir: str | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    from retouch_engine import validate_retouch_overrides
+
+    clean = validate_retouch_overrides(
+        overrides or {},
+        strict_v2=True,
+        allow_restricted_research=allow_restricted_research,
+    )
     config = dict(PRO_DEFAULTS)
-    config.update(overrides or {})
+    config.update(clean)
+    config["engine"] = "professional"
+    if not allow_restricted_research:
+        config["semantic"] = str(config.get("semantic", "auto")) if config.get("semantic", "auto") in {"auto", "mediapipe"} else "auto"
+        config["normal_relight"] = 0.0
+        config["identity_guard"] = 1.0
+    if debug_dir:
+        config["_debug_dir"] = str(debug_dir)
     rgb = np.ascontiguousarray(rgb, dtype=np.float32)
     original = rgb.copy()
     started = time.perf_counter()
+    _zero_keys = (
+        "blemish", "smoothing", "even_tone", "dodge_burn", "under_eye", "feature_clarity",
+        "hair_detail", "hair_finish", "cloth_finish", "body_skin_finish", "background_finish",
+        "face_slim", "nose_slim", "eye_enlarge", "body_slim",
+    )
+    if (
+        float(config.get("brightness", 0.0)) == 0.0
+        and float(config.get("normal_relight", 0.0)) == 0.0
+        and all(float(config.get(k, 0.0)) == 0.0 for k in _zero_keys)
+    ):
+        # All strength/geometry sliders are 0: no model inference needed, pixels are an exact no-op.
+        return original.copy(), {
+            "engine": "professional-region-aware-v1",
+            "elapsed_seconds": round(time.perf_counter() - started, 6),
+            "skipped_zero_intensity": True,
+            "faces_detected": 0,
+            "faces": [],
+            "face_boxes": [],
+            "detect_mode": "skipped",
+            "geometry": {"applied": False},
+            "semantic_backend": "skipped_zero_intensity",
+            "semantic_crop": [0, 0, int(rgb.shape[1]), int(rgb.shape[0])],
+            "semantic_details": {},
+            "semantic_warnings": [],
+            "normal_available": False,
+            "normal_relight": {"applied": False},
+            "hair": {"applied": False},
+            "clothing": {"applied": False},
+            "body_skin": {"applied": False},
+            "identity_check": {
+                "final_faces": 0, "stable_landmark_drift": 0.0, "geometry_landmark_drift": 0.0,
+                "drift_check": "skipped_no_change", "structural_face_change": False, "pass": True,
+            },
+            "quality_gate": {
+                "identity": True, "texture": True, "semantic": True, "normal": True,
+                "change_budget": True, "pass": True,
+            },
+            "mean_absolute_rgb_change": 0.0,
+            "body_geometry_applied": False,
+            "body_geometry": {"applied": False},
+            "config": config,
+        }
     faces, mode = detect_faces(rgb, return_mode=True)
     poses = detect_landmarks(rgb, pose=True)
     geometry, geometry_report, geo_faces = _micro_sculpt(rgb, faces, config)
@@ -863,9 +943,8 @@ def main() -> None:
     else:
         config = json.loads(args.config) if args.config else {}
     rgb, metadata = read_rgb(args.input)
-    if args.debug_dir:
-        config["_debug_dir"] = args.debug_dir
-    result, report = retouch_professional(rgb, config)
+    config.pop("_debug_dir", None)
+    result, report = retouch_professional(rgb, config, allow_restricted_research=False, debug_dir=args.debug_dir)
     save_rgb(args.output, result, metadata)
     Path(args.report).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps({"ok": True, "output": args.output, "faces": report["faces_detected"], "backend": report["semantic_backend"], "identity": report["identity_check"]}, ensure_ascii=False))

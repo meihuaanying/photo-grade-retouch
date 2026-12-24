@@ -15,9 +15,9 @@ import numpy as np
 
 from color_engine import read_rgb, save_rgb
 
-from runtime_config import TOOL_HOME
-FACE_MODEL = TOOL_HOME / "models" / "mediapipe" / "face_landmarker.task"
-POSE_MODEL = TOOL_HOME / "models" / "mediapipe" / "pose_landmarker_lite.task"
+from runtime_config import MEDIAPIPE_MODEL_DIR, TOOL_HOME
+FACE_MODEL = MEDIAPIPE_MODEL_DIR / "face_landmarker.task"
+POSE_MODEL = MEDIAPIPE_MODEL_DIR / "pose_landmarker_lite.task"
 FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109]
 LEFT_EYE = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246]
 RIGHT_EYE = [362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398]
@@ -25,11 +25,107 @@ LIPS = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 308, 324, 318, 402, 3
 DEFAULTS = {"blemish": 0.35, "smoothing": 0.24, "even_tone": 0.18, "brightness": 0.0, "face_slim": 0.0, "body_slim": 0.0, "texture": 0.78}
 
 
+PRO_ENGINES = {"professional", "pro", "professional-natural"}
+PRO_RANGES: dict[str, tuple[float, float]] = {
+    "blemish": (0.0, 1.0),
+    "smoothing": (0.0, 1.0),
+    "even_tone": (0.0, 1.0),
+    "brightness": (-0.1, 0.1),
+    "texture": (0.0, 1.5),
+    "dodge_burn": (0.0, 1.0),
+    "under_eye": (0.0, 1.0),
+    "feature_clarity": (0.0, 1.0),
+    "hair_detail": (0.0, 1.0),
+    "hair_finish": (0.0, 1.0),
+    "cloth_finish": (0.0, 1.0),
+    "body_skin_finish": (0.0, 1.0),
+    "background_finish": (0.0, 1.0),
+    "face_slim": (0.0, 1.0),
+    "nose_slim": (0.0, 1.0),
+    "eye_enlarge": (0.0, 1.0),
+    "body_slim": (0.0, 1.0),
+    "normal_relight": (0.0, 1.0),
+    "identity_guard": (0.0, 1.0),
+}
+LEGACY_RANGES: dict[str, tuple[float, float]] = {
+    "blemish": (0.0, 1.0),
+    "smoothing": (0.0, 1.0),
+    "even_tone": (0.0, 1.0),
+    "brightness": (-0.25, 0.25),
+    "face_slim": (0.0, 1.0),
+    "body_slim": (0.0, 1.0),
+    "texture": (0.0, 1.5),
+}
+
+
+def validate_retouch_overrides(
+    overrides: dict[str, Any] | None,
+    *,
+    strict_v2: bool = False,
+    allow_restricted_research: bool = False,
+) -> dict[str, Any]:
+    """Validate retouch keys, engine name and parameter ranges; reject typos instead of falling back silently."""
+    if overrides is None:
+        overrides = {}
+    if not isinstance(overrides, dict):
+        raise ValueError("retouch must be an object")
+    bad_internal = [k for k in overrides if str(k).startswith("_") or k == "allow_restricted_research"]
+    if bad_internal:
+        raise ValueError(f"Internal keys are not allowed in retouch JSON overrides: {sorted(bad_internal)}")
+    if not overrides:
+        return {}
+    raw_engine = overrides.get("engine")
+    if raw_engine is None:
+        engine = "professional" if strict_v2 else "legacy"
+    elif isinstance(raw_engine, str) and raw_engine.lower() in PRO_ENGINES:
+        engine = "professional"
+    elif isinstance(raw_engine, str) and raw_engine.lower() == "legacy":
+        engine = "legacy"
+    else:
+        raise ValueError(f"Unknown retouch engine {raw_engine!r}; allowed: 'professional' or 'legacy'")
+
+    ranges = PRO_RANGES if engine == "professional" else LEGACY_RANGES
+    allowed = set(ranges) | {"engine"} | ({"semantic"} if engine == "professional" else set())
+    unknown = set(overrides) - allowed
+    if unknown:
+        hint = " (use engine='professional' for semantic skin/hair/clothing parameters)" if engine == "legacy" else ""
+        raise ValueError(f"Unsupported retouch keys for {engine} engine: {sorted(unknown)}{hint}")
+    clean: dict[str, Any] = {"engine": engine}
+    for key, value in overrides.items():
+        if key == "engine":
+            continue
+        if key == "semantic":
+            allowed_semantics = {"auto", "mediapipe", "sapiens2"} if allow_restricted_research else {"auto", "mediapipe"}
+            if value not in allowed_semantics:
+                raise ValueError(f"retouch.semantic must be one of {sorted(allowed_semantics)}, got {value!r}")
+            clean[key] = value
+            continue
+        low, high = ranges[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value) or not low <= float(value) <= high:
+            raise ValueError(f"retouch.{key}={value!r} must be a finite number in [{low}, {high}]")
+        clean[key] = float(value)
+
+    if engine == "professional" and not allow_restricted_research:
+        if float(clean.get("normal_relight", 0)) != 0:
+            raise ValueError("retouch.normal_relight requires Sapiens surface normals (research-only); production normal_relight must be 0")
+        if float(clean.get("identity_guard", 1)) != 1.0:
+            raise ValueError("retouch.identity_guard must remain enabled (1.0) in production")
+    return clean
+
+
 def ensure_model(path: Path, url: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
-        urllib.request.urlretrieve(url, path)
-    return path
+    from download_utils import download_verified, verify_file
+    from model_manifest import MEDIAPIPE_MODELS
+
+    spec = MEDIAPIPE_MODELS.get(path.name)
+    if spec:
+        if path.is_file() and verify_file(path, size=spec["size"], sha256=spec["sha256"]):
+            return path
+        if path.exists():
+            raise RuntimeError(f"MediaPipe model failed SHA-256 verification: {path}; move it aside and run prepare_models.py --target mediapipe")
+        download_verified(url, path, size=spec["size"], sha256=spec["sha256"])
+        return path
+    raise RuntimeError(f"No pinned SHA-256 in model_manifest for {path.name}; refusing unverified model download")
 
 
 def detection_pixels(rgb: np.ndarray, max_side: int = 1600) -> tuple[np.ndarray, int, int]:
@@ -145,52 +241,146 @@ def _tile_faces(rgb: np.ndarray, grid: int, overlap: float = 0.2) -> list[list[t
     return found
 
 
-def _accept(rgb: np.ndarray, faces: list[list[tuple[float, float]]], min_face_px: int, min_skin_ratio: float) -> list[list[tuple[float, float]]]:
-    accepted = []
+def _face_oval_hw_ratio(points: list[tuple[float, float]]) -> float:
+    oval_pts = [points[i] for i in FACE_OVAL if i < len(points)]
+    if not oval_pts:
+        return 0.0
+    xs = [p[0] for p in oval_pts]
+    ys = [p[1] for p in oval_pts]
+    bw = max(1e-3, max(xs) - min(xs))
+    bh = max(0.0, max(ys) - min(ys))
+    return bh / bw
+
+
+def _semantic_face_skin_ratios(rgb: np.ndarray, faces: list[list[tuple[float, float]]]) -> list[float]:
+    """Fraction of FACE_OVAL pixels labelled face-skin (FACE_NECK) by MediaPipe selfie-multiclass.
+
+    YCbCr colour alone accepts orange cat fur and warm wooden furniture as skin. Semantic face-skin
+    labels separate human skin (including dim side-profiles and faces behind glass) from fur and
+    furniture without requiring frontal pose. Returns -1.0 if semantic labels are unavailable.
+    """
+    if not faces:
+        return []
+    try:
+        from portrait_pro_engine import FACE_NECK, _mp_labels
+
+        boxes = [_face_box(f) for f in faces]
+        labels, _, _ = _mp_labels(rgb, boxes)
+        ratios: list[float] = []
+        for points in faces:
+            oval = polygon_mask(rgb.shape[:2], points, FACE_OVAL) > 0
+            total = int(oval.sum())
+            if total < 16 or labels.shape != oval.shape:
+                ratios.append(0.0)
+            else:
+                ratios.append(float(((labels == FACE_NECK) & oval).sum()) / float(total))
+        return ratios
+    except Exception:
+        return [-1.0 for _ in faces]
+
+
+def _accept(
+    rgb: np.ndarray,
+    faces: list[list[tuple[float, float]]],
+    min_face_px: int,
+    min_skin_ratio: float,
+    min_face_skin_semantic_ratio: float = 0.35,
+) -> list[list[tuple[float, float]]]:
+    prefiltered: list[list[tuple[float, float]]] = []
     for points in _dedupe_faces(faces):
         box = _face_box(points)
         if box[2] - box[0] < min_face_px:
             continue
         if _skin_ratio(rgb, points) < min_skin_ratio:
             continue
+        if _face_oval_hw_ratio(points) < 0.85:
+            continue
+        prefiltered.append(points)
+    if not prefiltered:
+        return []
+    sem_ratios = _semantic_face_skin_ratios(rgb, prefiltered)
+    accepted = []
+    for points, sr in zip(prefiltered, sem_ratios):
+        if sr >= 0 and sr < min_face_skin_semantic_ratio:
+            continue
         accepted.append(points)
     return accepted
 
 
-def detect_faces(rgb: np.ndarray, max_side: int = 1600, tile_grids: tuple[int, ...] = (3, 4), min_face_px: int = 24, min_skin_ratio: float = 0.10, return_mode: bool = False):
-    """Detect faces on the whole frame first; only when nothing is found, retry on overlapping tiles.
+def detect_faces(
+    rgb: np.ndarray,
+    max_side: int = 1600,
+    tile_grids: tuple[int, ...] = (3, 4),
+    min_face_px: int = 24,
+    min_skin_ratio: float = 0.10,
+    return_mode: bool = False,
+    min_face_skin_semantic_ratio: float = 0.35,
+):
+    """Detect human faces on the whole frame first, then retry overlapping tiles and mirrored views.
 
-    Small or off-centre faces in wide shots are frequently missed by the whole-frame detector.
-    Tile retries are filtered by face size and skin ratio so props and backgrounds are not retouched.
+    EVERY path (whole-frame included) passes size, YCbCr skin and semantic face-skin verification so
+    pet faces and warm furniture patterns are not mistaken for human faces and retouched as skin.
     A strict profile is the last resort: the landmark model misses left-facing profiles but finds the
     same face when the frame is mirrored, so the mirrored frame is tried and the points mapped back.
     """
-    faces = _whole_frame(rgb)
+    faces = _accept(rgb, _whole_frame(rgb), min_face_px, min_skin_ratio, min_face_skin_semantic_ratio)
     if faces:
         return (faces, "whole") if return_mode else faces
     for grid in tile_grids:
-        accepted = _accept(rgb, _tile_faces(rgb, grid), min_face_px, min_skin_ratio)
+        accepted = _accept(rgb, _tile_faces(rgb, grid), min_face_px, min_skin_ratio, min_face_skin_semantic_ratio)
         if accepted:
             return (accepted, f"tile{grid}") if return_mode else accepted
     width = rgb.shape[1]
     mirrored = np.ascontiguousarray(rgb[:, ::-1])
     mapped = [[(width - 1 - x, y) for x, y in points] for points in _whole_frame(mirrored)]
-    accepted = _accept(rgb, mapped, min_face_px, min_skin_ratio)
+    accepted = _accept(rgb, mapped, min_face_px, min_skin_ratio, min_face_skin_semantic_ratio)
     if accepted:
         return (accepted, "mirror") if return_mode else accepted
     for grid in tile_grids:
         found = [[(width - 1 - x, y) for x, y in points] for points in _tile_faces(mirrored, grid)]
-        accepted = _accept(rgb, found, min_face_px, min_skin_ratio)
+        accepted = _accept(rgb, found, min_face_px, min_skin_ratio, min_face_skin_semantic_ratio)
         if accepted:
             return (accepted, f"mirror-tile{grid}") if return_mode else accepted
     return ([], "none") if return_mode else []
 
 
+def _pose_is_plausible_human(rgb: np.ndarray, pose_points: list[tuple[float, float]]) -> bool:
+    """Reject quadruped/furniture hallucinated poses using biped torso geometry + semantic occupancy."""
+    h, w = rgb.shape[:2]
+    diag = max(1.0, float(np.hypot(w, h)))
+    P = np.asarray(pose_points, dtype=np.float32)
+    if P.ndim != 2 or P.shape[0] < 25:
+        return False
+    ls, rs, lh, rh = P[11], P[12], P[23], P[24]
+    sw = float(np.linalg.norm(ls - rs))
+    if sw / diag < 0.05:
+        return False
+    sm, hm = (ls + rs) * 0.5, (lh + rh) * 0.5
+    tv = hm - sm
+    tilt = abs(float(np.degrees(np.arctan2(tv[0], max(1e-3, abs(float(tv[1])))))))
+    if tilt > 38.0:
+        return False
+    try:
+        from portrait_pro_engine import BACKGROUND, _mp_labels
+
+        labels, _, _ = _mp_labels(rgb, None)
+        quad = np.array([ls, rs, rh, lh], np.int32)
+        tq = np.zeros((h, w), np.uint8)
+        cv2.fillConvexPoly(tq, quad, 1)
+        mask = tq > 0
+        if labels.shape != mask.shape:
+            labels = cv2.resize(labels, (w, h), interpolation=cv2.INTER_NEAREST)
+        if mask.any() and float((labels[mask] != BACKGROUND).mean()) < 0.40:
+            return False
+    except Exception:
+        pass
+    return True
+
+
 def detect_landmarks(rgb: np.ndarray, pose: bool = False) -> list[list[tuple[float, float]]]:
     if pose:
-        if hasattr(mp, "solutions"):
-            return landmarks_from_legacy(rgb, True)
-        return landmarks_from_tasks(rgb, True)
+        raw = landmarks_from_legacy(rgb, True) if hasattr(mp, "solutions") else landmarks_from_tasks(rgb, True)
+        return [points for points in raw if _pose_is_plausible_human(rgb, points)]
     return detect_faces(rgb)
 
 
@@ -340,20 +530,23 @@ def retouch_face(rgb: np.ndarray, points: list[tuple[float, float]], config: dic
             lab[..., channel] += (averaged - lab[..., channel]) * even_tone * skin_crop
         lab[..., 0] += brightness * 100 * skin_crop
         toned = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
-        alpha = skin_crop[..., None]
-        crop = crop * (1 - alpha) + toned * alpha
+        # Lab deltas were already scaled by skin_crop above; apply once (no double alpha attenuation).
+        crop = np.clip(toned, 0, 1)
     rgb = rgb.copy()
     rgb[y0:y1, x0:x1] = np.clip(crop, 0, 1)
     return rgb, {"blemishes": kept, "skin_pixels": int(skin_hard.sum()), "skipped": False}
 
 
-def retouch(rgb: np.ndarray, overrides: dict[str, Any] | None = None) -> tuple[np.ndarray, dict[str, Any]]:
-    overrides = overrides or {}
-    if str(overrides.get("engine", "")).lower() in {"professional", "pro", "professional-natural"}:
+def retouch(rgb: np.ndarray, overrides: dict[str, Any] | None = None, *, allow_restricted_research: bool = False) -> tuple[np.ndarray, dict[str, Any]]:
+    clean = validate_retouch_overrides(overrides, strict_v2=False, allow_restricted_research=allow_restricted_research)
+    engine = clean.get("engine", "legacy")
+    if engine == "professional":
         from portrait_pro_engine import retouch_professional
-        return retouch_professional(rgb, overrides)
+        params = {k: v for k, v in clean.items() if k != "engine"}
+        return retouch_professional(rgb, params, allow_restricted_research=allow_restricted_research)
+    params = {k: v for k, v in clean.items() if k != "engine"}
     config = dict(DEFAULTS)
-    config.update(overrides)
+    config.update(params)
     faces = detect_landmarks(rgb)
     result = slim_face(rgb, faces, float(config["face_slim"]))
     poses = detect_landmarks(result, pose=True) if config["body_slim"] > 0 else []
@@ -366,7 +559,7 @@ def retouch(rgb: np.ndarray, overrides: dict[str, Any] | None = None) -> tuple[n
         result, report = retouch_face(result, points, config)
         reports.append(report)
     boxes = [[round(value, 1) for value in _face_box(points)] for points in faces]
-    return result, {"faces_detected": len(faces), "faces": reports, "face_boxes": boxes, "detect_mode": mode, "body_geometry_applied": bool(poses and config["body_slim"] > 0), "config": config}
+    return result, {"engine": "legacy", "faces_detected": len(faces), "faces": reports, "face_boxes": boxes, "detect_mode": mode, "body_geometry_applied": bool(poses and config["body_slim"] > 0), "config": config}
 
 
 def main() -> None:

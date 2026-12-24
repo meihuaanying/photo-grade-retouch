@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -41,14 +42,174 @@ DEFAULT_GRADE: dict[str, Any] = {
 HSL_CENTERS = {"red": 0.0, "orange": 0.075, "yellow": 0.16, "green": 0.34, "cyan": 0.52, "blue": 0.64, "purple": 0.78, "magenta": 0.9}
 
 
+def _apply_orientation(arr: np.ndarray, orientation: int) -> np.ndarray:
+    mapping = {
+        1: lambda a: a,
+        2: lambda a: np.fliplr(a),
+        3: lambda a: np.flipud(np.fliplr(a)),
+        4: lambda a: np.flipud(a),
+        5: lambda a: np.transpose(a, (1, 0, 2)),
+        6: lambda a: np.rot90(a, k=3, axes=(0, 1)),
+        7: lambda a: np.rot90(np.transpose(a, (1, 0, 2)), k=2, axes=(0, 1)),
+        8: lambda a: np.rot90(a, k=1, axes=(0, 1)),
+    }
+    func = mapping.get(int(orientation), mapping[1])
+    return np.ascontiguousarray(func(arr))
+
+
+def _independent_exif(im: Image.Image) -> Image.Exif:
+    exif = Image.Exif()
+    raw = im.getexif().tobytes()
+    if raw:
+        exif.load(raw)
+    exif[274] = 1
+    return exif
+
+
+
+GRADE_NUMERIC_RANGES: dict[str, tuple[float, float]] = {
+    "exposure": (-3.0, 3.0),
+    "temperature": (-100.0, 100.0),
+    "tint": (-100.0, 100.0),
+    "contrast": (-100.0, 100.0),
+    "highlights": (-100.0, 100.0),
+    "shadows": (-100.0, 100.0),
+    "whites": (-100.0, 100.0),
+    "blacks": (-100.0, 100.0),
+    "vibrance": (-100.0, 100.0),
+    "saturation": (-100.0, 100.0),
+    "clarity": (-100.0, 100.0),
+    "fade": (0.0, 100.0),
+    "grain": (0.0, 100.0),
+}
+_HSL_KEYS = set(HSL_CENTERS) | {"aqua"}
+_HEX_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
+
+
+def _finite_number(value: Any, label: str, low: float, high: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"{label} must be a finite number")
+    number = float(value)
+    if not low <= number <= high:
+        raise ValueError(f"{label}={value} is outside allowed range [{low}, {high}]")
+    return number
+
+
+def _adjustments_effective(adjustments: dict[str, Any]) -> bool:
+    for key, value in adjustments.items():
+        if key not in GRADE_NUMERIC_RANGES or key == "grain":
+            continue
+        number = float(value)
+        if key == "exposure" and abs(number) >= 0.02:
+            return True
+        if key == "fade" and abs(number) >= 3.0:
+            return True
+        if key not in {"exposure", "fade"} and abs(number) >= 1.0:
+            return True
+    split = adjustments.get("split_tone") if isinstance(adjustments.get("split_tone"), dict) else None
+    if split:
+        strength = float(split.get("strength", 0) or 0)
+        s_hex = str(split.get("shadows", "#000000")).lstrip("#")
+        h_hex = str(split.get("highlights", "#000000")).lstrip("#")
+        non_black = any(int(h, 16) > 12 for h in (s_hex[0:2], s_hex[2:4], s_hex[4:6], h_hex[0:2], h_hex[2:4], h_hex[4:6]))
+        if strength >= 2.0 and non_black:
+            return True
+    hsl = adjustments.get("hsl") if isinstance(adjustments.get("hsl"), dict) else {}
+    for sub in hsl.values():
+        if isinstance(sub, dict) and (
+            abs(float(sub.get("hue", 0) or 0)) >= 2.0
+            or abs(float(sub.get("saturation", 0) or 0)) >= 2.0
+            or abs(float(sub.get("luminance", 0) or 0)) >= 2.0
+        ):
+            return True
+    return False
+
+
+def validate_grade_overrides(
+    grade: dict[str, Any] | None,
+    *,
+    allow_designed: bool = True,
+    allow_internal: bool = False,
+    validate_regions: bool = True,
+) -> None:
+    """Strict key/type/range validation for a grade dictionary (never silently ignores typos)."""
+    if grade is None:
+        return
+    if not isinstance(grade, dict):
+        raise ValueError("grade must be an object")
+    extra_allowed = {"skin_protection", "regions"} if allow_designed else set()
+    if allow_internal:
+        extra_allowed.add("_subject_exposure")
+    allowed = set(DEFAULT_GRADE) | extra_allowed
+    unknown = set(grade) - allowed
+    if unknown:
+        raise ValueError(f"Unsupported grade keys: {sorted(unknown)} (check spelling; internal keys like _subject_exposure cannot be set directly)")
+    for key, value in grade.items():
+        if key in GRADE_NUMERIC_RANGES:
+            low, high = GRADE_NUMERIC_RANGES[key]
+            _finite_number(value, f"grade.{key}", low, high)
+        elif key == "grain_seed":
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 2147483647:
+                raise ValueError("grade.grain_seed must be an integer in [0, 2147483647]")
+        elif key == "split_tone":
+            if not isinstance(value, dict) or set(value) - {"shadows", "highlights", "strength"}:
+                raise ValueError("grade.split_tone accepts only shadows, highlights and strength")
+            for color_key in ("shadows", "highlights"):
+                if color_key in value and (not isinstance(value[color_key], str) or not _HEX_RE.match(value[color_key])):
+                    raise ValueError(f"grade.split_tone.{color_key} must be a #rrggbb hex color")
+            if "strength" in value:
+                _finite_number(value["strength"], "grade.split_tone.strength", 0, 100)
+        elif key == "hsl":
+            if not isinstance(value, dict):
+                raise ValueError("grade.hsl must be an object")
+            for color, adjustments in value.items():
+                if color not in _HSL_KEYS:
+                    raise ValueError(f"Unsupported HSL color: {color}")
+                if not isinstance(adjustments, dict) or set(adjustments) - {"hue", "saturation", "luminance"}:
+                    raise ValueError(f"HSL {color} accepts only hue, saturation, luminance")
+                for sub_key, sub_val in adjustments.items():
+                    _finite_number(sub_val, f"grade.hsl.{color}.{sub_key}", -100, 100)
+        elif key == "skin_protection":
+            _finite_number(value, "grade.skin_protection", 0, 1)
+        elif key == "_subject_exposure":
+            if not isinstance(value, dict) or not value:
+                raise ValueError("_subject_exposure must be a non-empty object when internal override is used")
+        elif key == "regions":
+            if not isinstance(value, dict):
+                raise ValueError("grade.regions must be an object")
+            if validate_regions:
+                from region_color_engine import REGION_ORDER, validate_region_adjustments
+                for region_name, spec in value.items():
+                    if region_name not in REGION_ORDER:
+                        raise ValueError(f"Unknown colour region: {region_name}")
+                    validate_region_adjustments(region_name, spec)
+
+
+def grade_has_effective_adjustment(grade: dict[str, Any] | None, auto_exposure: dict[str, Any] | None = None) -> bool:
+    """Return True only when tone/colour actually changes (grain-only or empty grade is False)."""
+    grade = grade or {}
+    if _adjustments_effective(grade):
+        return True
+    for region_spec in (grade.get("regions") or {}).values():
+        if isinstance(region_spec, dict) and region_spec.get("enabled", True) is not False and _adjustments_effective(region_spec):
+            return True
+    for auto in (auto_exposure, grade.get("_subject_exposure")):
+        if isinstance(auto, dict) and float(auto.get("target_median", 0) or 0) > 0 and float(auto.get("strength", 0) or 0) > 0:
+            return True
+    return False
+
+
+
 def read_rgb(path: str | Path, max_side: int | None = None) -> tuple[np.ndarray, dict[str, Any]]:
-    """Read an image as float32 RGB in [0,1], respecting EXIF orientation."""
+    """Read an image as float32 RGB in [0,1], respecting EXIF orientation for both JPEG/PNG and TIFF."""
     path = Path(path)
     if path.suffix.lower() in RAW_EXTENSIONS:
         raise ValueError(f"Decode RAW with darktable first: {path}")
     metadata: dict[str, Any] = {"source": str(path), "exif": None, "icc": None}
     if path.suffix.lower() in {".tif", ".tiff"} and tifffile is not None:
         data = tifffile.imread(path)
+        if data.ndim == 3 and data.shape[0] in (3, 4) and data.shape[-1] not in (3, 4):
+            data = np.moveaxis(data, 0, -1)
         if data.ndim == 2:
             data = np.repeat(data[..., None], 3, axis=2)
         if data.shape[-1] == 4:
@@ -61,10 +222,22 @@ def read_rgb(path: str | Path, max_side: int | None = None) -> tuple[np.ndarray,
             arr = np.clip(data.astype(np.float32), 0, 1)
         with Image.open(path) as im:
             metadata["icc"] = im.info.get("icc_profile")
+            exif = _independent_exif(im)
+            orientation = 1
+            if 274 in im.getexif():
+                orientation = int(im.getexif().get(274) or 1)
+            elif hasattr(im, "tag_v2") and 274 in im.tag_v2:
+                raw_val = im.tag_v2[274]
+                orientation = int(raw_val[0] if isinstance(raw_val, (tuple, list)) else raw_val)
+        if orientation not in range(1, 9):
+            orientation = 1
+        arr = _apply_orientation(arr, orientation)
+        exif[274] = 1
+        metadata["exif"] = exif
     else:
         with Image.open(path) as im:
             metadata["icc"] = im.info.get("icc_profile")
-            exif = im.getexif()
+            exif = _independent_exif(im)
             im = ImageOps.exif_transpose(im).convert("RGB")
             metadata["exif"] = exif
             arr = np.asarray(im, dtype=np.float32) / 255.0
@@ -81,7 +254,7 @@ def save_rgb(path: str | Path, arr: np.ndarray, metadata: dict[str, Any] | None 
     metadata = metadata or {}
     if path.suffix.lower() in {".tif", ".tiff"} and depth == 16:
         if tifffile is None:
-            raise RuntimeError("tifffile is required for 16-bit TIFF output")
+            raise RuntimeError("tifffile is required for 16-bit TIFF output (pip install tifffile)")
         tifffile.imwrite(path, np.round(arr * 65535).astype(np.uint16), photometric="rgb", compression="deflate", metadata=None)
         return
     im = Image.fromarray(np.round(arr * 255).astype(np.uint8), "RGB")
@@ -91,12 +264,10 @@ def save_rgb(path: str | Path, arr: np.ndarray, metadata: dict[str, Any] | None 
     if path.suffix.lower() in {".jpg", ".jpeg"}:
         kwargs.update(quality=quality, subsampling=0, optimize=True)
         if metadata.get("exif") is not None:
-            try:
-                exif = metadata["exif"]
-                exif[274] = 1
-                kwargs["exif"] = exif.tobytes()
-            except Exception:
-                pass
+            exif = Image.Exif()
+            exif.load(metadata["exif"].tobytes())
+            exif[274] = 1
+            kwargs["exif"] = exif.tobytes()
     elif path.suffix.lower() == ".png":
         kwargs.update(optimize=True)
     im.save(path, **kwargs)
@@ -299,7 +470,24 @@ def create_cube(scheme: dict[str, Any], path: str | Path, size: int = 33) -> Non
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def comparison(before: np.ndarray, after: np.ndarray, output: str | Path, title: str = "Before / After", right_label: str = "调色预览") -> None:
+def _cjk_font(size: int) -> tuple[Any, bool]:
+    for path in (
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+    ):
+        if Path(path).is_file():
+            try:
+                return ImageFont.truetype(path, size), True
+            except OSError:
+                pass
+    return ImageFont.load_default(), False
+
+
+def comparison(before: np.ndarray, after: np.ndarray, output: str | Path, title: str = "Before / After", right_label: str = "Retouch + Grade Preview") -> None:
     height = 900
     scale = height / before.shape[0]
     width = max(1, round(before.shape[1] * scale))
@@ -309,15 +497,28 @@ def comparison(before: np.ndarray, after: np.ndarray, output: str | Path, title:
     canvas.paste(Image.fromarray(b), (0, 64))
     canvas.paste(Image.fromarray(a), (width + 16, 64))
     draw = ImageDraw.Draw(canvas)
-    try:
-        font = ImageFont.truetype(r"C:\Windows\Fonts\msyh.ttc", 24)
-    except OSError:
-        font = ImageFont.load_default()
-    draw.text((18, 16), f"原图  |  {title}", font=font, fill="#E6E9EF")
-    draw.text((width + 34, 16), right_label, font=font, fill="#E6E9EF")
+    font, cjk = _cjk_font(24)
+    if cjk:
+        left_text = f"原图  |  {title}"
+        right_text = right_label if any(ord(ch) > 127 for ch in right_label) else f"效果  |  {right_label}"
+    else:
+        clean_title = title.encode("ascii", "ignore").decode("ascii").strip(" |") or "Preview"
+        left_text = f"Before | {clean_title}"
+        right_text = "Effect (After)"
+    def _clamp_text(text: str, max_w: int) -> str:
+        if draw.textlength(text, font=font) <= max_w:
+            return text
+        while len(text) > 2 and draw.textlength(text + "…", font=font) > max_w:
+            text = text[:-1]
+        return text + "…"
+    draw.text((18, 16), _clamp_text(left_text, width - 36), font=font, fill="#E6E9EF")
+    draw.text((width + 34, 16), _clamp_text(right_text, width - 52), font=font, fill="#E6E9EF")
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(output, quality=92)
+    im = canvas
+    fd_tmp = output.with_name(f".{output.name}.{id(im)}.tmp{output.suffix}")
+    im.save(fd_tmp, quality=92)
+    fd_tmp.replace(output)
 
 
 def main() -> None:

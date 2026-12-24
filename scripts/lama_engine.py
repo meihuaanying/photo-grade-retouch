@@ -12,11 +12,15 @@ import cv2
 import numpy as np
 import requests
 
-from runtime_config import TOOL_HOME
-MODEL_PATH = TOOL_HOME / "models" / "lama" / "big-lama.pt"
-# Mirror of the IOPaint release asset; every download is still checked against the official MD5.
-MODEL_URL = "https://hf-mirror.com/spaces/aryadytm/remove-photo-object/resolve/f00f2d12ada635f5f30f18ed74200ea89dd26631/assets/big-lama.pt"
-MODEL_MD5 = "e3aa4aaa15225a33ec84f9f4bc47e500"
+from runtime_config import MODEL_HOME
+from download_utils import download_verified
+from model_manifest import LAMA_MODEL
+
+MODEL_PATH = MODEL_HOME / "lama" / "big-lama.pt"
+MODEL_URL = LAMA_MODEL["url"]
+MODEL_FALLBACK_URLS = LAMA_MODEL["fallback_urls"]
+MODEL_MD5 = LAMA_MODEL["md5"]
+MODEL_SIZE = LAMA_MODEL["size"]
 
 
 def _md5(path: Path) -> str:
@@ -25,42 +29,18 @@ def _md5(path: Path) -> str:
 
 
 def download_lama() -> Path:
-    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    if MODEL_PATH.exists():
-        digest = _md5(MODEL_PATH)
-        if digest == MODEL_MD5:
-            return MODEL_PATH
-        raise RuntimeError(f"Existing LaMa model has an unexpected MD5: {MODEL_PATH}")
-    temporary = MODEL_PATH.with_suffix(".download")
     url = os.environ.get("LAMA_MODEL_URL", MODEL_URL)
-    if temporary.exists() and _md5(temporary) == MODEL_MD5:
-        temporary.replace(MODEL_PATH)
-        return MODEL_PATH
-    for attempt in range(1, 9):
-        existing = temporary.stat().st_size if temporary.exists() else 0
-        headers = {"Range": f"bytes={existing}-"} if existing else {}
-        try:
-            with requests.get(url, stream=True, headers=headers, timeout=(20, 120)) as response:
-                response.raise_for_status()
-                # A 200 response ignores Range and must replace, not append to, the partial file.
-                append = bool(existing and response.status_code == 206)
-                if append and not response.headers.get("Content-Range", "").startswith(f"bytes {existing}-"):
-                    raise RuntimeError("Mirror returned an invalid Content-Range")
-                with temporary.open("ab" if append else "wb") as handle:
-                    for chunk in response.iter_content(1024 * 1024):
-                        if chunk:
-                            handle.write(chunk)
-            break
-        except (requests.RequestException, OSError, RuntimeError) as exc:
-            print(f"LaMa download attempt {attempt}/8 interrupted: {exc}", flush=True)
-            if attempt == 8:
-                raise
-            time.sleep(min(15, attempt * 2))
-    digest = _md5(temporary)
-    if digest != MODEL_MD5:
-        raise RuntimeError(f"LaMa model MD5 mismatch: {digest}; partial file retained at {temporary}")
-    temporary.replace(MODEL_PATH)
-    return MODEL_PATH
+    fallbacks = [] if os.environ.get("LAMA_MODEL_URL") else list(MODEL_FALLBACK_URLS)
+    return download_verified(
+        url,
+        MODEL_PATH,
+        size=MODEL_SIZE,
+        md5=MODEL_MD5,
+        fallback_urls=fallbacks,
+        timeout=(20.0, 120.0),
+        max_attempts=8,
+        chunk_size=1024 * 1024,
+    )
 
 
 @lru_cache(maxsize=1)

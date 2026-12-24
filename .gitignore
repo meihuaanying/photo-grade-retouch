@@ -1,39 +1,51 @@
+# Python
 __pycache__/
 *.py[cod]
+*.egg-info/
 .venv/
 venv/
+.pytest_cache/
+.mypy_cache/
 .env
-.env.*
-*.log
-*.pid
-*.token
-*.key
-secrets.*
-photo-grade-retouch-self-test/
-豆包修图输出/
-models/
-comfy-output/
-comfy-temp/
 
-# Do not accidentally publish private photographs or generated batches.
+# Never commit model weights or downloaded caches
+models/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+*.task
+*.tflite
+*.bin
+
+# Never commit photographs / RAW files / rendered previews (protect user privacy)
 *.jpg
 *.jpeg
 *.png
-*.tif
-*.tiff
+*.webp
+*.heic
+*.heif
 *.nef
 *.cr2
 *.cr3
 *.arw
 *.dng
-*.raf
+*.orf
 *.rw2
+*.raf
+*.tif
+*.tiff
+*.bmp
 
-# Large model weights are downloaded separately and retain their own licenses.
-*.safetensors
-*.ckpt
-*.pt
-*.pth
-*.onnx
-*.task
-*.tflite
+# Local job / self-test / config artifacts (never commit external config.json with private paths)
+job.json
+proposals.json
+preview-manifest.json
+schemes.json
+final-report*.json
+scene-classification.json
+config.json
+*.log
+.DS_Store
+Thumbs.db

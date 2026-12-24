@@ -1,163 +1,150 @@
-# 方案 JSON
+# 方案 JSON 格式（严格 v2）
 
-顶层可以是方案数组，或 `{ "schemes": [...], "distinctness": {...} }`。一次最多 4 套，默认 3 套。`id` 只能使用简洁英文/数字/连字符。
+传给 `photo_workflow.py propose --schemes <path>` 的文件，顶层可以是方案列表 `[...]`，也可以是对象 `{"schemes": [...]}`。
+- **数量**：严格 v2 必须为 **2–4 套**（推荐 3 套）。
+- **`id`**：字符串，**1–64 字符，正则 `^[A-Za-z0-9_-]+$`**（如 `s1_natural_restore`、`s2_jp_airy_blue`）。**中文名放在 `name` 字段里**，`id` 里不要写中文或空格或斜杠（它是落盘文件名的一部分）。
+- **`name`**：给用户看的中文方案名（如 `"方案一 自然质感还原"`）。
 
-v2 新任务必须先完成 `references/analysis-and-design.md` 的分析封存。每套方案必须包含当前 `analysis_digest` 和完整 `design`；缺少任一项会在预览前失败。v1 旧任务仅作兼容。
+## 一、方案顶层完整示例
 
 ```json
 {
-  "schemes": [
-    {
-      "id": "natural",
-      "name": "专业自然",
-      "description": "按场景校正光比和色偏，保护肤色、衣物与背景层次",
-      "analysis_digest": "seal-analysis 返回的摘要",
-      "design": {
-        "intent": "保留现场氛围，同时建立自然的主体—背景分离",
-        "reference_basis": "本批图像分析；若有联网参考，写真实记录ID",
-        "risks": "窗边高光、暗部肤色和红色衣物饱和度",
-        "tone_plan": {"blacks": "保留黑位", "midtones": "以皮肤/主体而非全图决定中间调", "highlights": "压回窗外高光", "subject_background": "主体略亮、背景略降饱和"},
-        "color_plan": {"white_balance": "校正脸部偏绿，保留冷暖关系", "key_colors": "保护肤色与红衣", "saturation": "保持色彩体积", "harmony": "暖主体与冷背景"},
-        "region_plan": {"skin_or_subject": "肤色轻微去绿并提亮", "clothing_or_material": "保护红衣与针织纹理", "background": "背景独立降饱和"},
-        "portrait_plan": {"skin": "瑕疵减弱、保留毛孔", "features": "不改变五官", "hair": "增强发丝层次", "body": "不完整躯干不做几何", "geometry": "默认全部关闭"},
-        "scene_plans": {
-          "window_portrait": {"tone": "主体中间调优先，保护窗外高光", "color": "肤色去绿，背景保留暖木色", "regions": "皮肤与背景分别调整", "retouch": "皮肤光影为主，衣物纹理保护", "portrait_geometry": "侧脸和遮挡，几何全部关闭"}
-        }
+  "id": "s1_natural_restore",
+  "name": "方案一 自然质感还原",
+  "analysis_digest": "<从 job.json 读取的 analysis_digest，64位sha256>",
+  "reference_ids": ["ref_xhs_jp_portrait", "ref_xhs_food", "ref_xhs_cat"],
+  "auto_exposure": false,
+  "grade": {
+    "exposure": 0.08,
+    "contrast": 10,
+    "highlights": -24,
+    "shadows": 12,
+    "whites": -3,
+    "blacks": -4,
+    "temperature": 2,
+    "tint": 0,
+    "vibrance": 12,
+    "saturation": 2,
+    "clarity": 3,
+    "grain": 3,
+    "skin_protection": 0.7,
+    "split_tone": {"shadows": "#2C3A4A", "highlights": "#FFF0DC", "strength": 10}
+  },
+  "retouch": {
+    "engine": "professional",
+    "semantic": "mediapipe",
+    "blemish": 0.32,
+    "smoothing": 0.20,
+    "even_tone": 0.24,
+    "dodge_burn": 0.28,
+    "under_eye": 0.2,
+    "feature_clarity": 0.25,
+    "hair_detail": 0.22,
+    "hair_finish": 0.2,
+    "cloth_finish": 0.18,
+    "body_skin_finish": 0.2,
+    "background_finish": 0.1,
+    "face_slim": 0.0,
+    "nose_slim": 0.0,
+    "eye_enlarge": 0.0,
+    "body_slim": 0.0,
+    "normal_relight": 0.0,
+    "identity_guard": 1.0
+  },
+  "scene_overrides": {
+    "g_food": {
+      "retouch": {},
+      "grade": {"exposure": 0.10, "temperature": 10, "vibrance": 22, "contrast": 14, "highlights": -18}
+    },
+    "g_pet": {
+      "retouch": {},
+      "grade": {"temperature": -4, "tint": 2, "hsl": {"yellow": {"saturation": -25}}}
+    }
+  },
+  "design": {
+    "intent": "……（≥8字，具体说明这套风格要让这组照片达到什么视觉感受）",
+    "reference_basis": "……（≥8字，明确写出参考了 reference_ids 中哪几篇、作者的什么参数思路、如何按本次原片明暗色温折算）",
+    "risks": "……（≥8字，写出可能的偏色/溢出/肤质变平风险及如何规避）",
+    "tone_plan": {
+      "blacks": "……（≥4字）",
+      "midtones": "……（≥4字）",
+      "highlights": "……（≥4字）",
+      "subject_background": "……（≥4字）"
+    },
+    "color_plan": {
+      "white_balance": "……（≥4字）",
+      "key_colors": "……（≥4字）",
+      "saturation": "……（≥4字）",
+      "harmony": "……（≥4字）"
+    },
+    "region_plan": {
+      "skin_or_subject": "……（≥4字）",
+      "clothing_or_material": "……（≥4字）",
+      "background": "……（≥4字）"
+    },
+    "portrait_plan": {
+      "skin": "……（≥4字）",
+      "features": "……（≥4字）",
+      "hair": "……（≥4字）",
+      "body": "……（≥4字）",
+      "geometry": "……（≥4字，说明默认全0或用户指定项）"
+    },
+    "scene_plans": {
+      "g_portrait": {
+        "tone": "……（≥4字）",
+        "color": "……（≥4字）",
+        "regions": "……（≥4字）",
+        "retouch": "……（≥4字）",
+        "portrait_geometry": "……（≥4字，有人/姿态组必填）"
       },
-      "auto_exposure": {
-        "mode": "subject",
-        "target_region": "skin",
-        "target_median": 0.46,
-        "strength": 0.35,
-        "min": -0.15,
-        "max": 0.25,
-        "fallback": "global"
-      },
-      "grade": {
-        "exposure": 0.05,
-        "temperature": -2,
-        "tint": 1,
-        "contrast": 5,
-        "highlights": -18,
-        "shadows": 10,
-        "whites": 2,
-        "blacks": -2,
-        "vibrance": 6,
-        "saturation": 0,
-        "clarity": 2,
-        "fade": 0,
-        "grain": 0,
-        "skin_protection": 0.65,
-        "hsl": {"orange": {"hue": 0, "saturation": -2, "luminance": 2}},
-        "split_tone": {"shadows": "#000000", "highlights": "#000000", "strength": 0},
-        "regions": {
-          "background": {"saturation": -3, "on_missing": "report"},
-          "skin": {"temperature": 2, "vibrance": 2, "on_missing": "report"}
-        }
-      },
-      "color_quality": {"max_highlight_clip_increase": 8.0, "max_saturation_drop_ratio": 0.30},
-      "retouch": {
-        "engine": "professional",
-        "semantic": "auto",
-        "blemish": 0.50,
-        "smoothing": 0.32,
-        "texture": 0.96,
-        "even_tone": 0.32,
-        "brightness": 0.012,
-        "dodge_burn": 0.48,
-        "under_eye": 0.48,
-        "feature_clarity": 0.30,
-        "hair_detail": 0.30,
-        "hair_finish": 0.18,
-        "cloth_finish": 0.18,
-        "body_skin_finish": 0.22,
-        "face_slim": 0,
-        "nose_slim": 0,
-        "eye_enlarge": 0,
-        "body_slim": 0,
-        "normal_relight": 0
+      "g_food": {
+        "tone": "……（≥4字）",
+        "color": "……（≥4字）",
+        "regions": "……（≥4字）",
+        "retouch": "……（≥4字）"
       }
     }
-  ]
+  }
 }
 ```
 
-## grade 参数
+## 二、字段门禁细则（逐条来自源码）
 
-基础键以 `scripts/color_engine.py` 的 `DEFAULT_GRADE` 为准，另支持由 `region_color_engine.py` 执行的 `skin_protection` 与 `regions`。未知键、未知 HSL 色域或子键会立即报错，不再静默忽略。
-
-- `exposure`：EV（-3~3）。`temperature/tint`：-100~100，温度为负偏冷、正偏暖，tint 正偏品红。
-- `contrast/highlights/shadows/whites/blacks/vibrance/saturation/clarity/fade/grain`：-100~100（fade/grain 为 0~100），是本引擎标度，不是 Lightroom 滑块值。
-- `hsl`：`red/orange/yellow/green/cyan/blue/purple/magenta`，每项为 `{hue,saturation,luminance}`。`aqua` 是 `cyan` 的兼容别名，会真实执行。
-- `split_tone`：`{shadows:"#RRGGBB",highlights:"#RRGGBB",strength:0~100}`。
-- `skin_protection`：0~1，在全局调色后有限混回原皮肤，随后再执行独立皮肤区域；没有人像区域时记录为不适用。
-- `regions`：`background/subject/clothing/hair/skin`，区域内使用普通 grade 参数。`on_missing` 为 `report/error`，`feather` 可调整羽化，`enabled:false` 可显式关闭。
-- `.cube` 只导出全局基础 grade，不包含区域、逐张曝光、颗粒、精修或雪花。
-
-## 场景与单张覆盖
-
-- `design.scene_plans` 必须覆盖分析中的每个场景组，逐组写 `tone/color/regions/retouch`，有人像的组另写 `portrait_geometry`；缺组或增加未知组都会失败。
-- `scene_overrides.<场景组ID>`：覆盖同一场景的曝光、grade 或 retouch。
-- `image_overrides.<img_ID>`：单张例外，优先级最高。
-- 深度合并顺序为基础方案→场景→单张；`propose` 与 `finalize` 必须共同使用，不能只给预览做特殊效果。
-
-## 曝光适配
-
-`auto_exposure` 支持：
-
-- `mode:"global"`（默认）：根据扫描原图的全局亮度中位数做有限补偿。
-- `mode:"subject"`：根据当张实际人物分区计算；`target_region` 为 `subject` 或 `skin`。
-- `target_median/strength/min/max`：目标、补偿比例和 EV 上下限。
-- 主体区域不存在时默认失败；只有显式 `fallback:"global"` 才回退并记录。
-
-夜景、剪影、刻意低调或高调照片应降低目标或关闭自动曝光。预览和批量都记录实际 `applied_exposure`，并检查高光剪裁，不能只看是否变亮。
-
-## 方案差异与颜色质量
-
-`propose` 对实际代表图渲染计算 Lab 与 RGB 差异。默认至少满足平均 DeltaE 1.8 或平均绝对 RGB 差 0.008，可在顶层 `distinctness` 调整。仅做精修强度 A/B 时可显式 `distinctness.enabled=false`。
-
-`color_quality` 默认：
-
-- `max_highlight_clip_increase: 8.0`（百分点）。
-- `max_saturation_drop_ratio: 0.30`。
-
-刻意低饱和、剪影、高调方案可调整阈值，但必须在设计理由中说明并让用户看预览。最终保存后还会重读文件再检查一次。
-
-## 每套方案的对应效果图与交付锁
-
-- `propose` 为每套方案的每张代表图生成 `proposal-previews/<方案ID>-<图片ID>.jpg`，左侧原图、右侧当前方案实际效果；每套必须覆盖全部场景组。可靠人脸区域可用时另生成 `-detail.jpg`，用相同裁切展示精修与调色局部效果。
-- `方案总览.jpg` 只负责方案横向比较，不能替代逐场景组图片。联网参考图不能冒充方案实际效果图。
-- `preview-manifest.json` 绑定 `analysis_digest`、方案摘要、每张效果图的场景组、尺寸和 SHA-256。批准时会重读文件、检查可读性和哈希；缺失、损坏、错组或方案改后未重渲染均失败。
-- 实际把方案总览、逐场景组效果图及可用的人像局部图交付给用户后，执行：
-
-```powershell
-python scripts\photo_workflow.py deliver-previews --job "任务目录" --confirmation "已交付全部方案对应效果图与局部细节"
-```
-
-- 这个命令只记录真实交付，不会代替发送图片。未记录交付时 `approve` 拒绝；交付后图片或方案变化时 `finalize` 拒绝。修改方案并重新 `propose` 会清除旧交付记录。
-
-## retouch 参数
-
-- `engine:"professional"`：即使几何为 0，也执行皮肤、光影、五官、发丝、衣物与身体皮肤处理；生产 `semantic:"auto"` 固定 MediaPipe 整图 + 人脸局部分区。
-- `blemish`：小面积瑕疵减弱；`smoothing/texture`：基底与原纹理；`even_tone/brightness`：肤色均匀和局部亮度。
-- `dodge_burn/under_eye`：多尺度光影与眼下校正；`feature_clarity`：眼眉唇与轻微眼白去黄。
-- `hair_detail/hair_finish/cloth_finish/body_skin_finish`：发丝、衣料与身体皮肤。
-- `face_slim/nose_slim/eye_enlarge/body_slim`：新方案默认 0；仅用户明确需要且代表图分析允许时开启。正侧脸、大小、遮挡门控会进一步减弱或跳过。
-- `normal_relight`：生产固定 0；Sapiens2 只作公开图研究。
-- 专业预览与批量都执行人脸数、身份关键点、纹理、语义和变化预算门禁，失败不得静默出片。
-
-非人像素材通常 `retouch:{}`；不得为了满足模板而对人像不可见的产品、风景或建筑套用皮肤参数。
-
-## snow 参数（可选）
-
-```json
-"snow": {"enabled": true, "density": 1.0, "wind_angle": 14, "gust": 0.45, "face_protect": 0.6, "luma_adapt": 0.55, "skip_scene": ["indoor"]}
-```
-
-- 只在 `enabled:true` 时生效；室内外等标签来自逐张看图后的 `scene-classification.json`，存疑按不加雪。
-- 人脸保护读取精修报告的 `face_boxes`。密度过高会遮盖人物，必须先预览。
-- 雪花为合成效果，交付必须明示；双输出应与已确认方案共用同一 grade/retouch/auto/scene/image 覆盖，并在同一次 finalize 生成。
-
-## 蒙版选择
-
-`detections.json` 每个对象包括 `box/label/score/remove`，默认 `remove:false`。必须查看编号预览后才改为 true；SAM2 白色为待清理区域，红色只是可视化。任何蒙版变化都需要重新授权方案。
+1. **`analysis_digest`**：必须与 `seal-analysis` 后 `<job>/job.json` 中的 `analysis_digest` 完全相同。任何视觉分析修改后必须重新 `seal-analysis` 并把新 digest 写进所有方案。
+2. **`reference_ids`**：非空数组，且每个 id 必须在 `analysis/reference-research.json` 通过校验的参考 `id` 集合内。允许不同方案引用不同的参考子集（例如方案一引用自然通透参考、方案二专门引用日系清透与韩女参考），但各方案的 `reference_ids` 不必强行覆盖全部组——**全局参考文件里所有参考 `matched_scene_groups` 的并集**覆盖全部组即可。
+3. **`grade` / `scene_overrides` / `image_overrides`**：
+   - `grade` 键与范围详见 `references/color-theory.md`（16 个 `DEFAULT_GRADE` 键 + `skin_protection` + `regions`）。`propose` 会按每个场景组的代表图合并 `scene_overrides[gid].grade` 后跑 `validate_grade_overrides` 与 `grade_has_effective_adjustment`（外加方案顶层 `auto_exposure` 若有效也算）。
+   - **`scene_overrides`**：key 只能是已定义的 `scene_groups` id；每个值只能包含以下 5 个键的任意子集（多写别的键直接报错）：
+     `{"grade": {...}, "retouch": {...}, "auto_exposure": ..., "snow": {...}, "color_quality": {...}}`（`scheme_for_record` 使用 `deep_merge` 深合并覆盖顶层同名方案字段）。`grade` 也是深合并，所以组内写少量差异化键即可覆盖对应键。
+     - 注：`auto_exposure` 支持布尔或引擎要求的配置对象（开启自动主体/全局曝光补偿时以 `photo_workflow` 实现为准，不确定时写 `false` 或省略，手动 `exposure` 已足够可控）。
+   - **`image_overrides`**（可选）：key 为已知 `image_id`，允许子键同样是上述 5 个（用于对同组中某张特殊明暗原片单独微调曝光，避免整组一刀切）。
+4. **`retouch` 严格校验**：所有组（含 `scene_overrides` 里与顶层 `retouch` 深合并后的结果）都会通过 `validate_retouch_overrides(strict_v2=True)`：必须 `engine="professional"`（或省略默认 professional），参数范围见 `references/professional-retouch.md`。
+   - **非人像组彻底关闭精修的标准模板**：由于 `scene_overrides` 用 `deep_merge` 深合并，非人组写 `"retouch": {}` 会**继承顶层所有精修参数**（导致衣物/背景参数仍可能改动像素并被标 `retouch_applied=True`）！要彻底关闭精修，请在非人组 `scene_overrides[gid]["retouch"]` 写下面这份全零强度模板（技能图像数组统一为 `0~1` float32；已实测在标准 `0~1` 输入下对汉堡、猫、客厅、物件等非人素材输出与输入逐值相等，`max diff = 0.0`）：
+     ```json
+     {
+       "engine": "professional", "semantic": "mediapipe",
+       "blemish": 0, "smoothing": 0, "even_tone": 0, "brightness": 0, "texture": 1.0,
+       "dodge_burn": 0, "under_eye": 0, "feature_clarity": 0, "hair_detail": 0, "hair_finish": 0,
+       "cloth_finish": 0, "body_skin_finish": 0, "background_finish": 0,
+       "face_slim": 0, "nose_slim": 0, "eye_enlarge": 0, "body_slim": 0,
+       "normal_relight": 0, "identity_guard": 1.0
+     }
+     ```
+   - 同理，`color_quality` 门禁在 `_process_pixels` 中对每组检查三项指标（只允许收紧阈值，不能放宽）：
+     - `highlight_clip`：`highlight_clip_increase_pct` ≤ `max_highlight_clip_increase`（默认 8.0）；
+     - `shadow_clip`：`shadow_clip_increase_pct` ≤ `max_shadow_clip_increase`（默认 5.0）——**深色背景猫毛/夜景人像注意别用负 `blacks` 配重蓝分离把暗部压死黑**，浅调风格用正 `blacks`（如 +4）抬黑位更安全；
+     - `saturation_volume`：`saturation_drop_ratio` ≤ `max_saturation_drop_ratio`（默认 0.30）——低饱和杂志风若把饱和度拉得过猛导致平均饱和度掉超 30% 会被拦下。
+5. **`snow` 对象**：常用键 `enabled`（bool）、`density`（数值，0–1 区间合理密度如 0.15–0.45，单调点乘核验见单测）、`skip_scene`（字符串数组，室内策略写 `["indoor"]`）。
+   - `snow_engine.snow_skip_reason` 规则：
+     - 场景归一化后为 `"indoor"` 且 `"indoor"` 在 `skip_scene` 中 → 跳过（原因 `scene_indoor_skipped`）；
+     - `"indoor"` 在 `skip_scene` 中，而当前图场景标签为 `""` / `"unknown"` / `"unclassified"` / `"none"` → **保守跳过**（原因 `scene_unclassified_skipped_indoor_policy`），宁可未标注户外不加雪，绝不冒室内飘雪风险；
+     - `scene` 为 `"outdoor"` → 正常加雪。
+   - 场景标签由 `visual-analysis.json` 各组 `scene`（或单图覆盖 `scene`）在 `seal-analysis` 时自动写入 `scene-classification.json` 和 `job["images"][i]["scene"]`。`scene-classification.json` 的 `analysis_digest` 与封存一致且其摘要计入 `compute_base_input_fingerprint` 与审批 payload。
+6. **`design` 文本门禁**：
+   - `intent`、`reference_basis`、`risks` 最少 **8** 字；`tone_plan`/`color_plan`/`region_plan`/`portrait_plan`/`scene_plans` 内的具体字段每项最少 **4** 字。
+   - 禁止整段文字去掉空格标点符号后**等于**以下占位词（大小写不敏感）：`默认`、`无`、`暂无`、`待定`、`略`、`同上`、`常规`、`正常`、`随意`、`看情况`、`未知`、`无要求`、`n/a`、`na`、`none`、`null`、`nil`、`tbd`、`todo`、`test`、`placeholder`。写完整句子自然不会误触。
+   - `scene_plans` 的键集合**必须恰好等于**全部场景组 id（不能多写不存在的组，也不能漏组）。
+   - 若某组在 `machine-analysis` 中 `faces_detected > 0` 或 `pose_detected` 为 true（或视觉分析写了 `portrait_review`），该组 `scene_plans[gid]` 必须含非空 `portrait_geometry` 字段；同时顶层 `design.portrait_plan` 五个键都必填（v2 统一要求写全，纯非人题材也写“本组无人像仅用于全局规范说明”之类的具体内容）。
+7. **输入指纹与审批失效保护**：
+   - `propose` 计算每张图的基础输入指纹（含原文件、清理蒙版路径与内容、场景标签 `scene-classification.json` 等）写入 `preview-manifest.json`。
+   - 任何在 `propose` 之后对蒙版、`scene-classification.json`、参考文件、方案文件的修改，都会在 `deliver-previews` / `approve` / `finalize` 阶段被哈希或指纹校验拦截。修改后请重新 `propose`（若动了视觉分析/蒙版路径并影响封存或场景映射，先重新 `seal-analysis` 和 `mask_engine.py approve` 再 `propose`）。

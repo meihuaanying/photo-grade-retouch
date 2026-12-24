@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-unit-tests:
+    name: Offline unit tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install system dependencies (ExifTool & CJK fonts)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libimage-exiftool-perl fonts-noto-cjk
+          exiftool -ver
+
+      - name: Install Python core dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verify tracked repository hygiene (no private paths / weights / images / bytecode)
+        run: |
+          python - <<'PY'
+          import subprocess
+          from pathlib import Path
+
+          tracked = [line for line in subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\0") if line]
+          if not tracked:
+              raise SystemExit("git ls-files returned no tracked files")
+
+          forbidden_ext = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".nef", ".dng", ".cr3", ".tif", ".tiff",
+                           ".pt", ".pth", ".ckpt", ".onnx", ".safetensors", ".task", ".tflite", ".pyc"}
+          bad_files = [rel for rel in tracked if Path(rel).suffix.lower() in forbidden_ext]
+          if bad_files:
+              raise SystemExit(f"Forbidden media/weight/bytecode files tracked in repo: {bad_files}")
+
+          # Concatenated so this scanner file itself never contains the contiguous forbidden literals.
+          private_needles = ["D:\\" + "DATA", "D:/" + "DATA", "DoubaoPhoto" + "Tools", "陈" + "瑶", "C:\\Users\\" + "Lenovo", "ghp" + "_", "github_pat" + "_"]
+          leaks = []
+          for rel in tracked:
+              p = Path(rel)
+              if p.suffix.lower() in {".py", ".md", ".txt", ".yml", ".yaml", ".json"}:
+                  text = p.read_text(encoding="utf-8", errors="replace")
+                  for n in private_needles:
+                      if n in text:
+                          leaks.append(f"{rel}: contains {n!r}")
+          if leaks:
+              raise SystemExit("Private path / token leaks detected:\n" + "\n".join(leaks))
+          print(f"Repository hygiene check passed on {len(tracked)} tracked files.")
+          PY
+
+      - name: Byte-compile all scripts
+        run: python -m compileall -q scripts
+
+      - name: Run offline unit test suite (no torch / model weights / darktable / local tool dir required)
+        env:
+          PHOTO_DARKTABLE: /nonexistent/darktable-cli
+          PHOTO_TOOL_HOME: ${{ runner.temp }}/empty-tool-home
+          PHOTO_CONFIG: ${{ runner.temp }}/nonexistent-config.json
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python scripts/unit_self_test.py

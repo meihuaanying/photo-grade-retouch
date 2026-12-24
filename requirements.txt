@@ -1,6 +1,8 @@
-numpy>=2.0
+# Core dependencies (color, analysis, EXIF, MediaPipe Tasks models, offline unit tests & CI)
+numpy>=1.26
 opencv-python-headless>=4.10
 Pillow>=10.0
-mediapipe>=0.10.30
-requests>=2.32
-psutil>=6.0
+tifffile>=2024.1.30
+mediapipe>=0.10.14
+requests>=2.31
+psutil>=5.9

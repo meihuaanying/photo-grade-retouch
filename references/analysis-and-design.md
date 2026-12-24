@@ -1,142 +1,144 @@
-# 通用摄影分析与方案设计（v2 强制流程）
+# 通用摄影分析与封存流程（v2）
 
-本流程适用于人像写真、婚礼、旅拍、街拍、亲子、产品、美食、建筑、风景及其他摄影素材。题材名称只是描述，不对应固定预设；每次必须重新分析实际图像。
+适用题材：人像特写/半身、全身/运动写真、婚纱旅拍、亲子家庭、宠物萌宠、美食菜品、室内空间/家居、建筑街景、多物体静物与产品拼贴等。**绝不预设“只有人像”**。
 
-## 不可跳过的顺序
+## 一、代表图选取规则
+- 从 `<job>/job.json` 中 `status == "ready"` 的图片里挑选代表图：
+  - 总数不超过 **8** 张；
+  - 每个你准备划分的 `scene_group` **至少要有 1 张代表图**（否则 `propose` 预览无法覆盖该组）。
+- 代表图应当能代表一组里共同的光位/色温/题材属性；同组内若有严重曝光差异常片，可通过方案 `image_overrides` 单独微调，或在划分 `scene_groups` 时按光位不同拆成两组。
 
-`scan → machine-analysis → 实际看图并写 visual-analysis → seal-analysis → 方案设计与 propose → 实际交付每套对应效果图 → deliver-previews → 用户选择/反馈 → approve → finalize → 全量质检`
-
-- 新 `scan` 默认 `workflow_version=2`。未完成并封存分析时，`propose` 直接拒绝。
-- 方案必须带相同的 `analysis_digest`。分析或源图在确认后改变，批量处理会锁定。
-- v1 仅用于继续既有旧任务或旧回归，不得为了省事给新任务显式降级。
-
-## 1. 代表图与场景组
-
-1. 扫描后先看全部预览或联系表，不只看首、中、尾三张。
-2. 按真实内容划分场景组：题材、地点、光线、色温、室内外、逆光/顺光、人物可见程度或产品材质发生变化时，应考虑分组。
-3. 每组至少选一张详细代表图，总共 1–8 张；复杂文件夹应增加代表图，而不是强行归入一个组。
-4. 每张照片必须且只能属于一个场景组。场景 ID 由本次素材决定，不使用固定的圣诞、夜景等模板。
-
-```powershell
-python scripts\design_workflow.py machine-analysis --job "任务目录" --ids img_0001,img_0008,img_0020
+## 二、`machine-analysis` 产出与真人语义过滤
+运行：
+```bash
+python scripts/design_workflow.py machine-analysis --job "<job>" --ids img_0001,img_0003,img_0005
 ```
+生成 `<job>/analysis/machine-analysis.json`：
+- `representative_ids`：参与机器分析的代表图 id 列表；
+- `images` 每项包含：
+  - 明暗指标：亮度均值/中位数/分位点、直方图分布、高光与阴影裁剪比例等；
+  - 色彩指标：RGB/Lab/HSV 均值与分散度、白平衡偏移倾向、饱和度分布等；
+  - `faces_detected`（整数，检出的真人脸数）与 `pose_detected`（布尔，是否检出可信人体姿态）。
+- **为什么猫和客厅检出数变成 0 是正确行为**：通用面部关键点模型和人体姿态模型在猫脸、毛绒玩具、暖色木家具、四足动物上容易产生假阳性。`retouch_engine` 现已统一用面部椭圆几何 + MediaPipe 面部皮肤分区语义占比（阈值 0.35）+ 人体肩宽比/躯干倾角/躯干语义三重过滤。过滤后：
+  - 只有 `faces_detected > 0` 或 `pose_detected` 为真的图，代码才强制要求你写 `portrait_review` 和 `scene_plans` 的 `portrait_geometry`；
+  - 如果你肉眼确认图里确实有真人，但机器因严重遮挡/极小远景没检出来：你依然可以在 `visual-analysis.json` 对应条目主动加上 `portrait_review`，并在 `scene_plans` 加 `portrait_geometry`（此时 `group_has_person` 会按有人组处理）。
 
-机器分析输出全局亮度、分位曝光、RGB/Lab、HSV 饱和度、剪裁、主色板，以及能检测到人物时的脸部质量、皮肤、头发、衣物、主体和背景区域指标。机器指标只是证据，不替代人眼判断光线方向、材质、美感和蒙版可信度。
+## 三、`visual-analysis.json` 完整结构
 
-## 2. `analysis/visual-analysis.json`
-
-必须实际查看代表图、分区图和全组预览后编写。顶层字段：
-
-- `status: "complete"`、`task_type`、`material_summary`。
-- `scene_groups`：每组包含 `id/member_ids/visual_summary/lighting_notes/color_notes/preservation_priorities`。
-- `images`：覆盖全部代表图。每张包含 `id/scene_group/visual_observations/lighting_notes/color_notes/confidence/subject_review`。
-- `subject_review` 包含 `subject/materials_colors/background`；检测到人脸时还必须有 `portrait_review`，包含 `skin/features/hair/body_clothing/geometry`。
-- 可选 `reference_research`：只记录真实检索到的参考；未检索或失败要如实写，不能编造热度。
+写入 `<job>/analysis/visual-analysis.json`（UTF-8 JSON 对象）：
 
 ```json
 {
   "status": "complete",
-  "task_type": "mixed / portrait / landscape / product / 其他实际描述",
-  "material_summary": "本批素材的题材、拍摄条件和主要差异",
+  "task_type": "海边运动写真与室内人像混合批次（自行按实际填写具体题材描述）",
+  "material_summary": "非空字符串：概述本批涉及的皮肤、棉麻/羊毛/皮革/金属/织物、食物、毛发、木石等主要材质及其固有色特征",
   "scene_groups": [
     {
-      "id": "window_portrait",
-      "member_ids": ["img_0001", "img_0002"],
-      "visual_summary": "人物位于窗边，脸部与窗外光比大",
-      "lighting_notes": "主光来自画面左侧，脸部右侧阴影明显",
-      "color_notes": "室内暖光与窗外冷光并存，红衣需要保护",
-      "preservation_priorities": ["身份与五官", "红衣细节", "窗外高光"]
+      "id": "g_portrait_indoor",
+      "member_ids": ["img_0005"],
+      "scene": "indoor",
+      "visual_summary": "非空：这组画面拍的是什么、构图与主体位置",
+      "lighting_notes": "非空：光源类型、光位方向、光质软硬、光比与高光/暗部问题",
+      "color_notes": "非空：色温冷暖、偏色倾向、主辅色关系与关键材质固有色",
+      "preservation_priorities": ["非空字符串数组：必须保住的特征，如肤质纹理/标志性痣/特定服装色/瑜伽垫道具"]
+    },
+    {
+      "id": "g_beach_outdoor",
+      "member_ids": ["img_0001"],
+      "scene": "outdoor",
+      "visual_summary": "晴天海滩全身运动人像",
+      "lighting_notes": "强日光侧上方硬光，沙滩反光强",
+      "color_notes": "天空青蓝、沙滩亮黄白、小麦色皮肤",
+      "preservation_priorities": ["肢体舒展比例", "瑜伽垫完整"]
     }
   ],
   "images": [
     {
-      "id": "img_0001",
-      "scene_group": "window_portrait",
-      "visual_observations": "三分侧脸，头发遮挡一侧面部",
-      "lighting_notes": "左侧软光，脸部右侧偏暗，窗外接近高光边界",
-      "color_notes": "肤色略偏绿，红衣饱和度高，背景为暖木色",
-      "confidence": "medium：遮挡侧参数需保守",
+      "id": "img_0005",
+      "scene_group": "g_portrait_indoor",
+      "visual_observations": "非空：该代表图的具体视觉观察（人物姿态、服装、道具、背景元素、需清理的杂物）",
+      "lighting_notes": "非空：该图具体受光情况（可与组级互补写更细）",
+      "color_notes": "非空：该图具体色彩情况",
+      "confidence": "high",
       "subject_review": {
-        "subject": "三分侧脸人物",
-        "materials_colors": "红色针织衣物、深发色、自然肤色",
-        "background": "暖木背景与冷色窗光"
+        "subject": "非空：画面主体是什么",
+        "materials_colors": "非空：主体材质与固有色（如暖橙肤色、深藏青羊毛西装、白衬衫）",
+        "background": "非空：背景内容、亮度与干扰元素（如红幕布、左侧路人）"
       },
       "portrait_review": {
-        "skin": "局部油光与眼下阴影，保留毛孔",
-        "features": "遮挡侧不大眼、不改鼻形",
-        "hair": "只改善发丝层次，不改变发型",
-        "body_clothing": "躯干不完整，不做形体几何，保护针织纹理",
-        "geometry": "本张关闭脸形和五官几何"
+        "skin": "非空：皮肤状态观察（瑕疵、油光、暗沉、泛红、纹理状况）",
+        "features": "非空：五官神态观察（眼神、眼白黄度、牙齿、唇部、鼻翼光影；仅写美化观察不改五官结构）",
+        "hair": "非空：发质发型观察（毛躁、贴头皮、发丝光泽、发色）",
+        "body_clothing": "非空：体态与服装观察（姿态舒展度、衣物褶皱、肩颈线条）",
+        "geometry": "非空：几何边界说明（如：身份特征明确，保持脸型下颌五官几何全 0）"
+      }
+    },
+    {
+      "id": "img_0001",
+      "scene_group": "g_beach_outdoor",
+      "visual_observations": "海滩瑜伽全身男性，左后方沙滩有站立路人需清除",
+      "lighting_notes": "强侧顶日光，肢体阴影边缘清晰，沙滩高反光",
+      "color_notes": "蓝天青蓝饱和高，沙滩亮白微黄，黑黄运动服对比强",
+      "confidence": "high",
+      "subject_review": {
+        "subject": "做瑜伽的男性与瑜伽垫",
+        "materials_colors": "小麦色皮肤、黑黄速干运动服、深蓝瑜伽垫",
+        "background": "蓝天碧海浅沙滩及远处路人"
+      },
+      "portrait_review": {
+        "skin": "全身景别面部很小，皮肤做轻度匀肤保留健康小麦光泽",
+        "features": "景别原因五官像素小，仅做自然清晰度不液化",
+        "hair": "短发自然轮廓",
+        "body_clothing": "运动服速干质感保留，瑜伽垫边缘不受变形影响",
+        "geometry": "全身动作比例锁定，四肢与肩腰几何全 0"
       }
     }
   ]
 }
 ```
 
-完成后封存：
+### 硬性校验点（`validate_visual_analysis`）
+- `status` 必须为 `"complete"`；`task_type`、`material_summary` 为非空非占位字符串。
+- 所有 `scene_groups[*].member_ids` 拼起来**恰好无重叠、无遗漏**地覆盖 `job["images"]` 中 `status == "ready"` 的全部图片 id！
+- 每组 `id`、`visual_summary`、`lighting_notes`、`color_notes` 非空，`preservation_priorities` 为非空字符串列表。
+- 可选 `scene`（或组内 `environment` 字段）取值合法：
+  - `normalize_scene_label` 支持 `"indoor"`（别名 `"室内"`, `"屋内"`, `"车内"`, `"棚内"` 等归一为 `indoor`）与 `"outdoor"`（别名 `"outdoors"`, `"室外"`, `"户外"`, `"外景"` 等归一为 `outdoor`）；非法字符串直接抛 `ValueError`。
+  - **强烈建议每个组都显式写 `"scene": "indoor"` 或 `"outdoor"`**：不写时默认为 `"unknown"`，而雪花策略对 `unknown` 会按室内安全策略跳过（避免室内误加雪），因此户外想加雪的图片一定要准确标成 `"outdoor"`。
+- `images` 列表的 `id` 集合**必须恰好等于** `machine-analysis.json` 的 `representative_ids`（不多不少）。每项 `scene_group` 必须属于该图在 `scene_groups` 中所属的组 id。
+- 每项 `confidence` 非空（常用 `"high"` / `"medium"`），`subject_review` 中 `subject`、`materials_colors`、`background` 三键都非空。
+- 若该代表图在 `machine-analysis` 中 `faces_detected > 0` 或 `pose_detected` 为真，必须提供完整非空 `portrait_review`（`skin/features/hair/body_clothing/geometry` 五键缺一不可）。
 
-```powershell
-python scripts\design_workflow.py seal-analysis --job "任务目录"
+## 四、`seal-analysis` 封存做了什么
+
+```bash
+python scripts/design_workflow.py seal-analysis --job "<job>"
 ```
+1. 重新运行 `validate_visual_analysis` 校验视觉分析与机器分析的一致性。
+2. 计算并写入 `job["analysis_digest"]`（绑定 `machine-analysis.json` + `visual-analysis.json` 的内容哈希）。
+3. 根据 `visual-analysis.json` 的组级 `scene`（或 `environment`）与单图可选 `scene` 覆盖生成场景映射 `visual_scene_map(visual)`，**自动写入 `<job>/scene-classification.json`**：
+   - 结构包含 `analysis_digest` 与 `images` 字典（`{"img_0001": {"scene": "outdoor"}, ...}`）；
+   - 同时把 `record["scene"]` 写到 `job["images"]` 对应记录中并保存 `job.json`。
+4. 把 `job["status"]` 设为 `"analyzed"`。
 
-## 3. 方案设计，不是套风格名
+封存后若再想改 `visual-analysis.json` 或 `scene` 标签：直接改文件再跑一次 `seal-analysis` 即可生成新的 `analysis_digest` 和场景文件；旧 `proposals` / `preview-manifest` 因 `analysis_digest` 或 `base_inputs` 指纹变化会自动失效，必须重新 `propose` 并给用户看新效果图。
+（`photo_workflow.load_scene_map` 还做了兼容回退：若老任务没有 `scene-classification.json`，会尝试从 `analysis/visual-analysis.json` 实时计算场景映射；新任务无需手动创建该文件，交给 `seal-analysis` 自动生成最可靠。）
 
-每套方案必须有 `analysis_digest` 和 `design`：
+## 五、跨题材泛化设计要点
 
-- `intent/reference_basis/risks`：视觉目标、真实参考依据、主要风险。
-- `tone_plan`：`blacks/midtones/highlights/subject_background`，分别说明黑位、中间调、高光和主体—背景分离。
-- `color_plan`：`white_balance/key_colors/saturation/harmony`，说明白平衡、关键固有色、饱和度体积和色彩关系。
-- `region_plan`：`skin_or_subject/clothing_or_material/background`，说明各区域保护或调整方向。
-- 有人脸时必须有 `portrait_plan`：`skin/features/hair/body/geometry`，与实际代表图分析对应。
-- `scene_plans` 必须逐场景组覆盖，键集合与全部分析场景组完全一致；每组写 `tone/color/regions/retouch`，有人像的组另写 `portrait_geometry`。不能只写一份通用说明覆盖不同光线或题材。
+| 题材 | 影调色彩关注点 | 精修/清理/雪花边界 |
+|---|---|---|
+| 面部特写/半身肖像 | 皮肤血色（橙/红 HSL 轻调）、眼白中性灰、唇色自然、背景色不抢脸 | `retouch` 低强度多参数协同；几何全 0；眼白去黄不发蓝；保留痣与细纹；可正常加雪但避开面部五官（雪花引擎自带人脸避让） |
+| 全身/运动/旅拍 | 环境光比、天空高光、肢体立体度与服装质感；大场景保持空间层次 | `pose_detected` 触发 `portrait_review` 与 `portrait_geometry`；禁几何拉伸四肢；保护瑜伽垫/滑板/球拍等专属道具不进路人蒙版 |
+| 宠物（猫狗等） | 毛色固有色（金棕/纯白不偏蓝）、眼神光清亮、毛发质感锐度、背景互补色 | 人脸/姿态过滤防止猫被当人磨皮；组级 `retouch` 零强度或 `{}`；通过 `grade` 全局与 `hsl`（如压黄毛）调色 |
+| 美食餐饮 | 暖调食欲感、中调亮度、油光高光控制、红色肉类/番茄不溢出、蔬菜翠绿 | 非人组关闭人像精修保护芝麻脆皮纹理；用 `grade` 全局与 `hsl` 调食物固有色，不用 `regions.skin` |
+| 室内空间/家居/建筑 | 窗内外光比（压窗光提室内暗部）、混合色温（窗外冷+室内暖）、透视横平竖直观感 | 室内 `scene: "indoor"` 强制禁雪；关人像精修；保留木纹/布艺/墙面材质；清理无关路人但不抹掉固定家具装饰 |
+| 多物体/产品/拼贴 | 各物件中性色准、金属反光质感、统一色温但不抹平固有色 | 关人像精修；用全局 `grade` 统一色温与对比；蒙版清理仅限明确要去的背景杂物 |
 
-至少提供 2–3 套真正不同的方向。`propose` 会对代表图实际渲染结果计算 Lab 差异和 RGB 差异；过于接近时拒绝交付方案板。用户明确要求只做精修强度 A/B 时，可在方案文件顶层显式设置 `distinctness.enabled=false`，不能用此开关掩盖本应不同的调色方案。
+## 六、EXIF 与元数据完整保留标准（`metadata_engine.preserve_metadata`）
 
-## 4. 场景与单张覆盖
-
-```json
-"scene_overrides": {
-  "window_portrait": {
-    "auto_exposure": {"mode": "subject", "target_region": "skin", "target_median": 0.46, "strength": 0.35, "min": -0.15, "max": 0.25, "fallback": "global"},
-    "grade": {"regions": {"skin": {"temperature": 2, "vibrance": 2}}},
-    "retouch": {"face_slim": 0, "eye_enlarge": 0}
-  }
-},
-"image_overrides": {
-  "img_0007": {"grade": {"highlights": -18}}
-}
-```
-
-合并顺序：基础方案 → 场景覆盖 → 单张覆盖。预览和批量使用同一合并逻辑。
-
-## 5. 区域调色与主体曝光
-
-`grade.regions` 支持 `background/subject/clothing/hair/skin`，区域内部使用普通 grade 参数。顺序为背景→主体→衣物→头发→皮肤；预览与批量一致。
-
-- `skin_protection`：0–1，在全局调色后把有限比例的原皮肤像素混回，降低肤色被全局风格带偏的风险；随后仍可执行独立皮肤区域调色。
-- `auto_exposure.mode: "global"` 使用扫描时全图中位数；`"subject"` 使用当张实际人物分区，可设 `target_region: "subject" 或 "skin"`。
-- 主体曝光找不到区域时默认报错；只有明确写 `fallback: "global"` 才允许回退并记录。
-- 单个区域缺失会写入 `missing_reported`；`on_missing: "error"` 可直接失败。所有配置区域都无法执行时整张照片失败，不能静默交付。
-- 非人像素材可使用全局、亮度和材质导向调色。没有可靠人物/主体区域时，不伪造皮肤、衣物或主体蒙版；需要更复杂非人物主体蒙版时，应先准备并审核真实蒙版，再进入方案。
-
-`.cube` 只包含全局基础风格，不包含逐张曝光、人物分区、几何精修或雪花；不能把 LUT 说成完整方案。
-
-## 6. 预览与批量门禁
-
-- 未知 grade 键、未知 HSL 色域或 HSL 子键立即报错；`aqua` 明确归一到 `cyan`，不再静默跳过。
-- 默认检查高光剪裁增加不超过 8 个百分点、平均饱和度下降比例不超过 30%。刻意低饱和、高调或剪影方案可在 `color_quality` 中明确调整阈值，并必须在设计理由和预览中说明。
-- 专业精修继续执行人脸数、身份关键点、纹理、语义和变化预算门禁。
-- **每套方案都必须附对应当前方案参数真实渲染的前后效果图，不能只给风格名、参数或网络参考图。** 每套覆盖全部代表图、每个场景组至少一张；总览只用于横向比较，不能替代逐场景组效果图。有人脸且有可靠局部区域时，同时生成并交付统一裁切的人像细节图。
-- `preview-manifest.json` 记录方案摘要、代表图 ID、场景组、效果图路径、尺寸和 SHA-256；`propose` 后必须重新读取图片验证。任何图片缺失、损坏、错组或被改动都会锁定批准。
-- 必须通过客户端实际交付这些图片供用户查看，再运行 `deliver-previews --confirmation "实际交付内容"`。只提供本地路径、只描述效果或仅执行命令都不算交付。该确认会绑定到批准令牌，重新 `propose` 后必须重新交付。
-- 联网参考图是风格依据，不是本方案的效果证明；若一并展示，应明确标注“参考案例”和真实来源，不能与当前照片的实际效果图混淆。
-- 用户确认只覆盖所选方案、当前分析摘要、当前效果图交付清单、当前源图和蒙版。修改任何一项都需要重新确认。
-- 批量后逐张重读最终 JPEG/TIFF，核验尺寸、方向、EXIF、GPS、MakerNotes 和 ICC；源文件没有的字段单独说明，不伪称保留。
-
-## 7. 独立回归
-
-```powershell
-python scripts\design_self_test.py --out "新的测试目录" --portrait "公开测试人像.png"
-```
-
-该回归使用三类合成题材与公开人像，验证未分析锁定、参数报错、区域实际执行、场景覆盖、主体曝光、方案差异、逐方案/逐场景效果图、未交付批准锁、损坏图片拒绝、交付确认、最终尺寸和元数据。合成图只用于流程回归，不等同于证明所有真实题材都已达到同一美学水平；每种新题材仍需代表图效果图预览和用户确认。
+每轮交付前对每张成片自动执行（也可单独调用核验）：
+1. **保留源字段**：通过 ExifTool 把源文件的 EXIF、MakerNotes（厂商私有信息，尼康 NEF/JPEG 镜头与机身参数）、GPS、IPTC、ICC Profile 写回输出成片。
+2. **非标准 XMP 镜像等效豁免**：某些中间工具会在 XMP 中生成与标准 EXIF 值完全一致的镜像标签（如 `xmp:exposuretime` 文本格式与 EXIF 数值标签命名不同），若逐值核对确认对应 EXIF 已存在且一致，将其列入 `preserved_via_exif_equivalent` 视为已保留而不误报丢失，同时在报告中如实展示数量与明细。
+3. **源无字段绝不编造**：源图本身没有的 EXIF 字段（例如部分公开图无 GPS 或序列号）保持为空，并在报告的未填/缺失项中如实呈现；绝不把其他照片的拍摄参数伪造进去。
+4. **方向与像素尺寸**：像素在读取阶段已按 EXIF `Orientation`（1–8 全映射与 `ImageOps.exif_transpose` 像素级一致，单测覆盖）转正，输出 `Orientation` 强制规范为 `1`，并核验 `actual_pixel_dimensions` 与实际输出像素宽高一致（`pixel_dimensions_ok` 与 `orientation_ok` 均为 true，`preserve_metadata` 返回 `ok: True` 才算通过）。
+5. **PNG/TIF/JPG 格式**：用户日常验收默认 `--format jpg`（画质参数高质量），需要无损中间结果或 16-bit 时可传 `--format tif`（元数据同样由 `preserve_metadata` 写入与校验）。

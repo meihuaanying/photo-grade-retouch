@@ -15,6 +15,7 @@ from color_engine import analyze_rgb, apply_grade, comparison, create_cube, read
 from photo_workflow import approve, finalize, grade_for_record, load_job, propose, save_job, scan
 from mask_engine import approve_masks
 from metadata_engine import preserve_metadata, read_metadata, run_exiftool
+from runtime_config import TOOL_HOME
 
 
 def make_test_photo(path: Path, variant: int) -> None:
@@ -180,6 +181,6 @@ def main(output_root: Path) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", default=str(Path.cwd() / "photo-grade-retouch-self-test"))
+    parser.add_argument("--output", default=str(TOOL_HOME / "self-test"))
     args = parser.parse_args()
     main(Path(args.output))

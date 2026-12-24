@@ -15,13 +15,15 @@ from typing import Any
 
 from color_engine import RAW_EXTENSIONS
 
-from runtime_config import EXIFTOOL, TOOL_HOME
+from PIL import Image
+from runtime_config import EXIFTOOL as RUNTIME_EXIFTOOL
 
 EXIFTOOL_CANDIDATES = (
-    EXIFTOOL,
-    TOOL_HOME / "exiftool" / "exiftool.exe",
     Path(r"C:\Program Files\ExifTool\exiftool.exe"),
     Path(r"C:\Program Files (x86)\ExifTool\exiftool.exe"),
+    Path("/usr/bin/exiftool"),
+    Path("/usr/local/bin/exiftool"),
+    Path("/opt/homebrew/bin/exiftool"),
 )
 PRESERVED_PREFIXES = ("EXIF:", "MakerNotes:", "GPS:", "XMP:", "IPTC:", "ICC_Profile:")
 REQUIRED_TAGS = {
@@ -32,6 +34,7 @@ REQUIRED_TAGS = {
     "gpslatitude", "gpslongitude", "gpslatituderef", "gpslongituderef", "gpsaltitude", "gpsaltituderef",
     "gpstimestamp", "gpsdatestamp", "gpsimgdirection", "gpsimgdirectionref",
 }
+IDENTITY_AUX_TAGS = {"creator", "artist", "copyright", "rights", "by-line", "byline", "credit", "creditline", "source", "title", "headline", "caption", "description", "subject", "keywords", "city", "country", "location", "locationcreated", "city"}
 STRUCTURAL_TAGS = {
     "orientation", "imagewidth", "imageheight", "exifimagewidth", "exifimageheight", "pixelxdimension",
     "pixelydimension", "rowsperstrip", "samplesperpixel", "bitsample", "compression", "photometricinterpretation",
@@ -47,16 +50,38 @@ STRUCTURAL_PARTS = (
 
 
 def find_exiftool() -> Path:
-    override = os.environ.get("EXIFTOOL")
-    if override and Path(override).is_file():
-        return Path(override)
-    for candidate in EXIFTOOL_CANDIDATES:
-        if candidate.is_file():
-            return candidate
+    for env_key in ("PHOTO_EXIFTOOL", "EXIFTOOL"):
+        override = os.environ.get(env_key, "").strip()
+        if override:
+            candidate = Path(override)
+            if candidate.is_file():
+                return candidate
+            raise RuntimeError(f"{env_key} is set to a non-existent file: {candidate}")
+    if RUNTIME_EXIFTOOL.is_file():
+        return RUNTIME_EXIFTOOL
     on_path = shutil.which("exiftool") or shutil.which("exiftool.exe")
     if on_path:
         return Path(on_path)
-    raise RuntimeError("ExifTool is required for final metadata preservation but was not found")
+    for candidate in EXIFTOOL_CANDIDATES:
+        if candidate.is_file():
+            return candidate
+    raise RuntimeError("ExifTool is required for metadata preservation but was not found; install it or set EXIFTOOL / local config")
+
+
+def _exiftool_env(executable: Path) -> dict[str, str]:
+    environment = os.environ.copy()
+    if os.name == "nt":
+        windir = environment.get("SystemRoot", r"C:\Windows")
+        environment["PATH"] = os.pathsep.join([
+            str(executable.parent), str(executable.parent / "exiftool_files"),
+            str(Path(windir) / "System32"), windir,
+        ])
+    else:
+        current_path = environment.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+        environment["PATH"] = os.pathsep.join([str(executable.parent), current_path])
+    environment.pop("PERL5LIB", None)
+    environment.pop("PERLLIB", None)
+    return environment
 
 
 @lru_cache(maxsize=1)
@@ -67,13 +92,7 @@ def exiftool_version() -> str:
     sanitized environment and retries as run_exiftool and fall back to a label instead of raising.
     """
     executable = find_exiftool()
-    environment = os.environ.copy()
-    environment["PATH"] = os.pathsep.join([
-        str(executable.parent), str(executable.parent / "exiftool_files"),
-        r"C:\Windows\System32", r"C:\Windows",
-    ])
-    environment.pop("PERL5LIB", None)
-    environment.pop("PERLLIB", None)
+    environment = _exiftool_env(executable)
     failure = ""
     for attempt in range(3):
         try:
@@ -92,36 +111,23 @@ def exiftool_version() -> str:
 
 
 def run_exiftool(arguments: list[str], timeout: int = 180) -> subprocess.CompletedProcess[str]:
-    """Use a UTF-8 argument file so Windows does not corrupt non-ASCII photo paths."""
-    argfile_dir = TOOL_HOME / "work"
-    argfile_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", newline="\n", prefix="exiftool-args-", suffix=".txt",
-        dir=argfile_dir, delete=False,
-    ) as handle:
-        argfile = Path(handle.name)
-        handle.write("\n".join(["-charset", "filename=UTF8", *arguments]) + "\n")
+    """Use a per-call isolated UTF-8 argument file so Windows never corrupts non-ASCII paths."""
     executable = find_exiftool()
-    environment = os.environ.copy()
-    environment["PATH"] = os.pathsep.join([
-        str(executable.parent), str(executable.parent / "exiftool_files"),
-        r"C:\Windows\System32", r"C:\Windows",
-    ])
-    environment.pop("PERL5LIB", None)
-    environment.pop("PERLLIB", None)
-    try:
+    environment = _exiftool_env(executable)
+    with tempfile.TemporaryDirectory(prefix="photo-exiftool-") as tmp_dir:
+        argfile = Path(tmp_dir) / "args.txt"
+        argfile.write_text("\n".join(["-charset", "filename=UTF8", *arguments]) + "\n", encoding="utf-8", newline="\n")
+        result: subprocess.CompletedProcess[str] | None = None
         for attempt in range(3):
             result = subprocess.run(
                 [str(executable), "-@", str(argfile)], capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=timeout,
-                cwd=str(executable.parent), env=environment,
+                cwd=str(executable.parent) if os.name == "nt" else None, env=environment,
             )
             if result.returncode == 0 or "Failed to load Perl DLL" not in result.stderr:
                 break
-            # This launcher failure happens before any argument is executed, so retrying is safe.
             time.sleep(0.75 * (attempt + 1))
-    finally:
-        argfile.unlink(missing_ok=True)
+    assert result is not None
     if result.returncode != 0:
         raise RuntimeError(f"ExifTool failed ({result.returncode}): {result.stderr.strip() or result.stdout.strip()}")
     return result
@@ -153,7 +159,11 @@ def _same_value(source: Any, output: Any, tag: str | None = None) -> bool:
         tolerance = 1e-5 if tag in {"aperturevalue", "maxaperturevalue", "shutterspeedvalue"} else 1e-7
         return math.isclose(float(source), float(output), rel_tol=tolerance, abs_tol=1e-7)
     if isinstance(source, list) and isinstance(output, list):
-        return len(source) == len(output) and all(_same_value(a, b, tag) for a, b in zip(source, output))
+        if len(source) == len(output) and all(_same_value(a, b, tag) for a, b in zip(source, output)):
+            return True
+        # XMP bags/lists may be re-ordered by a writer; treat multiset equality as identical.
+        dump = lambda items: sorted(json.dumps(item, ensure_ascii=False, sort_keys=True, default=str) for item in items)
+        return len(source) == len(output) and dump(source) == dump(output)
     return source == output
 
 
@@ -191,7 +201,9 @@ def preserve_metadata(source: str | Path, output: str | Path, width: int, height
     if not output.is_file():
         raise RuntimeError(f"Cannot preserve metadata; output does not exist: {output}")
     arguments = [
-        "-TagsFromFile", str(source), "-all:all", "-icc_profile",
+        # '#' copies raw tag values (exact rationals/numbers) instead of print-converted strings, so
+        # non-standard rational values (e.g. PaintShop Pro ShutterSpeedValue) never round-trip-shift.
+        "-TagsFromFile", str(source), "-all:all#", "-icc_profile",
         "-EXIF:Orientation#=1", f"-EXIF:ExifImageWidth={int(width)}", f"-EXIF:ExifImageHeight={int(height)}",
         "-ThumbnailImage=", "-PreviewImage=",
     ]
@@ -204,7 +216,13 @@ def preserve_metadata(source: str | Path, output: str | Path, width: int, height
     source_data, output_data = read_metadata(source, output)
     source_fields = {key: value for key, value in source_data.items() if _is_preserved(key) and not key.startswith("ICC_Profile:")}
     output_fields = {key: value for key, value in output_data.items() if _is_preserved(key) and not key.startswith("ICC_Profile:")}
+    exif_matched_tags: dict[str, list[tuple[str, Any]]] = {}
+    for k, v in source_fields.items():
+        if k.startswith(("EXIF:", "GPS:")) and k in output_fields and _same_value(v, output_fields[k], _tag_name(k)):
+            exif_matched_tags.setdefault(_tag_name(k), []).append((k, output_fields[k]))
+
     missing_exif, missing_maker, missing_auxiliary, missing_required = [], [], [], []
+    preserved_via_exif_equivalent: list[dict[str, str]] = []
     matched_exif = 0
     for key, value in sorted(source_fields.items()):
         matched = key in output_fields and _same_value(value, output_fields[key], _tag_name(key))
@@ -213,13 +231,23 @@ def preserve_metadata(source: str | Path, output: str | Path, width: int, height
         if is_exif and matched:
             matched_exif += 1
         if not matched:
+            tag = _tag_name(key)
+            # Legacy sources may carry non-standard XMP-exif mirror properties (e.g. <exif:Artist>,
+            # <exif:FlashPixVersion>) that ExifTool deliberately refuses to re-encode as XMP. Only when
+            # the same-named real EXIF/GPS tag was verified identical on the output do we treat that
+            # mirror as preserved via its EXIF equivalent (and report it explicitly). EXIF/GPS/MakerNotes
+            # tags themselves never receive this exemption.
+            exif_equiv = None if (is_exif or is_maker) else exif_matched_tags.get(tag)
+            if exif_equiv:
+                preserved_via_exif_equivalent.append({"source_key": key, "preserved_as": exif_equiv[0][0]})
+                continue
             if is_exif:
                 missing_exif.append(key)
             elif is_maker:
                 missing_maker.append(key)
             else:
                 missing_auxiliary.append(key)
-            if _tag_name(key) in REQUIRED_TAGS and not is_maker:
+            if tag in REQUIRED_TAGS and is_exif:
                 missing_required.append(key)
     source_icc_fields, output_icc_fields = _icc_fields(source_data), _icc_fields(output_data)
     source_icc, output_icc = bool(source_icc_fields), bool(output_icc_fields)
@@ -229,23 +257,47 @@ def preserve_metadata(source: str | Path, output: str | Path, width: int, height
     ]
     raw = source.suffix.lower() in RAW_EXTENSIONS
     # RAW containers and proprietary MakerNotes can contain non-transferable fields; never hide them.
-    strict_missing = missing_required if raw else missing_required + [k for k in missing_exif + missing_maker if k not in missing_required]
+    strict_aux = [
+        k for k in missing_auxiliary
+        if not raw and k.startswith(("XMP:", "IPTC:")) and _tag_name(k) in IDENTITY_AUX_TAGS
+    ]
+    strict_missing = list(missing_required)
+    if not raw:
+        strict_missing += [k for k in missing_exif + missing_maker if k not in strict_missing]
+        strict_missing += [k for k in strict_aux if k not in strict_missing]
     icc_ok = not source_icc or (output_icc and not missing_icc)
     if not icc_ok:
         strict_missing = strict_missing + (missing_icc or ["ICC_Profile"])
     orientation = _orientation(output_data)
     orientation_ok = orientation == 1
-    ok = not strict_missing and icc_ok and orientation_ok
+    with Image.open(output) as out_image:
+        actual_w, actual_h = out_image.size
+    dimensions_ok = (int(actual_w), int(actual_h)) == (int(width), int(height))
+    ok = not strict_missing and icc_ok and orientation_ok and dimensions_ok
     warnings = []
     if raw and (missing_exif or missing_maker):
         warnings.append("RAW-specific or proprietary fields not transferable to the final format are listed explicitly")
-    if missing_auxiliary:
-        warnings.append("Some auxiliary XMP/IPTC fields differ; see missing_auxiliary_fields")
+    non_identity_aux = [k for k in missing_auxiliary if k not in strict_aux]
+    if non_identity_aux:
+        warnings.append("Some non-identity auxiliary XMP/IPTC fields differ (e.g. writer MetadataDate); identity/copyright fields are strictly verified")
     backend = f"ExifTool {exiftool_version()}"
     if "unknown" in backend:
         warnings.append("ExifTool version lookup failed; metadata copy and verification still completed")
+    failed_checks = []
+    if strict_missing:
+        failed_checks.append("required/exif/identity metadata fields missing or changed")
+    if not icc_ok:
+        failed_checks.append("embedded ICC profile missing or changed")
+    if not orientation_ok:
+        failed_checks.append(f"Orientation must be 1, got {orientation}")
+    if not dimensions_ok:
+        failed_checks.append("output pixel dimensions do not match expected width/height")
+    derived_fields = sorted(key for key in source_data if key.startswith(("EXIF:", "GPS:", "MakerNotes:")) and _is_structural(key))
+    if not _has_exif_colorspace(source):
+        derived_fields.append("EXIF:ColorSpace (explicitly set to 1 / sRGB because source had no EXIF ColorSpace)")
     return {
         "ok": ok,
+        "failed_checks": failed_checks,
         "backend": backend,
         "source": str(source),
         "output": str(output),
@@ -256,6 +308,7 @@ def preserve_metadata(source: str | Path, output: str | Path, width: int, height
         "missing_makernote_fields": missing_maker,
         "missing_auxiliary_fields": missing_auxiliary,
         "missing_icc_fields": missing_icc,
+        "preserved_via_exif_equivalent": preserved_via_exif_equivalent,
         "source_icc": source_icc,
         "output_icc": output_icc,
         "source_icc_field_count": sum(len(values) for values in source_icc_fields.values()),
@@ -263,8 +316,10 @@ def preserve_metadata(source: str | Path, output: str | Path, width: int, height
         "icc_preserved": icc_ok,
         "orientation": orientation,
         "orientation_ok": orientation_ok,
+        "pixel_dimensions_ok": dimensions_ok,
+        "actual_pixel_dimensions": [int(actual_w), int(actual_h)],
         "expected_dimensions": [int(width), int(height)],
-        "derived_or_recomputed_fields": sorted(key for key in source_data if key.startswith(("EXIF:", "GPS:", "MakerNotes:")) and _is_structural(key)),
+        "derived_or_recomputed_fields": derived_fields,
         "raw_source": raw,
         "warnings": warnings,
     }
