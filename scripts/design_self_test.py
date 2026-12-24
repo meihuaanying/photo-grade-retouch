@@ -173,6 +173,9 @@ def main(root: Path, portrait: Path) -> None:
     assert final["done"] == 4 and final["errors"] == 0, final
     assert all(item["metadata"]["ok"] for item in final["items"])
     assert all(item["color_report"]["final_file_quality_gate"]["pass"] for item in final["items"])
+    finalize(job, resume=True)
+    resumed = json.loads((job / "final-report.json").read_text(encoding="utf-8"))
+    assert resumed["done"] == 4 and resumed["errors"] == 0, "Completed job could not resume through the preview gate"
     visual_path = job / "analysis" / "visual-analysis.json"
     original = visual_path.read_text(encoding="utf-8")
     try:
@@ -189,7 +192,7 @@ def main(root: Path, portrait: Path) -> None:
     report = {
         "ok": True,
         "job": str(job),
-        "checks": ["unknown_parameters_rejected", "aqua_cyan_equivalent", "colour_volume_gate", "scheme_distinctness", "analysis_before_design", "scene_plan_required", "scene_group_overrides", "regional_background_and_skin", "subject_exposure", "reference_effect_manifest", "preview_delivery_required", "preview_file_integrity", "approval_and_finalize", "metadata", "analysis_change_lock"],
+        "checks": ["unknown_parameters_rejected", "aqua_cyan_equivalent", "colour_volume_gate", "scheme_distinctness", "analysis_before_design", "scene_plan_required", "scene_group_overrides", "regional_background_and_skin", "subject_exposure", "reference_effect_manifest", "preview_delivery_required", "preview_file_integrity", "approval_and_finalize", "completed_resume", "metadata", "analysis_change_lock"],
         "final_done": final["done"],
         "final_errors": final["errors"],
     }
