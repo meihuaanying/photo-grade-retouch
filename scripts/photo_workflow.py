@@ -288,8 +288,8 @@ def validate_preview_manifest(job_dir: Path, job: dict[str, Any], scheme_id: str
     proposals = json.loads(proposals_path.read_text(encoding="utf-8"))
     if manifest.get("analysis_digest") != job.get("analysis_digest") or manifest.get("proposal_digest") != sha256_json(proposals):
         raise RuntimeError("Reference effect previews do not match the current analysis and proposals")
-    expected_representatives = {r["id"]: r.get("scene_group") for r in job["images"] if r.get("representative") and r.get("status") == "ready"}
-    expected_groups = {r.get("scene_group") for r in job["images"] if r.get("representative") and r.get("status") == "ready"}
+    expected_representatives = {r["id"]: r.get("scene_group") for r in job["images"] if r.get("representative") and r.get("status") in {"ready", "done", "final_error"}}
+    expected_groups = {r.get("scene_group") for r in job["images"] if r.get("representative") and r.get("status") in {"ready", "done", "final_error"}}
     proposal_by_id = {item.get("id"): item for item in proposals.get("schemes", [])}
     selected = [item for item in manifest.get("schemes", []) if scheme_id is None or item.get("id") == scheme_id]
     if not selected or (scheme_id is None and len(selected) != len(proposal_by_id)):
