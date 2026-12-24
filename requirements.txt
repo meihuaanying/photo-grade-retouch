@@ -1,0 +1,6 @@
+numpy>=2.0
+opencv-python-headless>=4.10
+Pillow>=10.0
+mediapipe>=0.10.30
+requests>=2.32
+psutil>=6.0
