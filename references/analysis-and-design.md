@@ -10,9 +10,10 @@
 
 ## 二、`machine-analysis` 产出与真人语义过滤
 运行：
-```bash
-python scripts/design_workflow.py machine-analysis --job "<job>" --ids img_0001,img_0003,img_0005
+```powershell
+& '<PYTHON>' '<SKILL_DIR>/scripts/design_workflow.py' machine-analysis --job '<job>' --ids img_0001,img_0003,img_0005
 ```
+（`<PYTHON>` 为 `SKILL.md` 解析验证过的解释器绝对路径，`<SKILL_DIR>` 为技能目录绝对路径；PowerShell 必须带开头 `& `，bash 环境去掉 `& `。）
 生成 `<job>/analysis/machine-analysis.json`：
 - `representative_ids`：参与机器分析的代表图 id 列表；
 - `images` 每项包含：
@@ -110,8 +111,8 @@ python scripts/design_workflow.py machine-analysis --job "<job>" --ids img_0001,
 
 ## 四、`seal-analysis` 封存做了什么
 
-```bash
-python scripts/design_workflow.py seal-analysis --job "<job>"
+```powershell
+& '<PYTHON>' '<SKILL_DIR>/scripts/design_workflow.py' seal-analysis --job '<job>'
 ```
 1. 重新运行 `validate_visual_analysis` 校验视觉分析与机器分析的一致性。
 2. 计算并写入 `job["analysis_digest"]`（绑定 `machine-analysis.json` + `visual-analysis.json` 的内容哈希）。

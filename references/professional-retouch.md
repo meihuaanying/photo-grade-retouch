@@ -58,15 +58,17 @@ v2 严格任务 `engine` 必须写 `"professional"`，`semantic` 写 `"mediapipe
 
 当用户对人像精修轻重拿不准，或需要在选定大调色方向前先看精修力度 A/B（例如“自然保守档” vs “精细立体档”），运行：
 
-```bash
-python scripts/professional_preview.py \
-  --job "<job目录或job.json路径>" \
-  --out "<全新的独立预览目录>" \
-  --ids img_0001,img_0005 \
-  --semantic mediapipe \
+```powershell
+# PowerShell 写法（换行符为反引号 `；若写单行命令也可直接空格连写）；bash 写法见下方注释
+& '<PYTHON>' '<SKILL_DIR>/scripts/professional_preview.py' `
+  --job '<job目录或job.json路径>' `
+  --out '<全新的独立预览目录>' `
+  --ids img_0001,img_0005 `
+  --semantic mediapipe `
   --variants natural,sculpted
+# bash 环境：去掉开头的 & ，行尾换行符改用 \ 连接
 ```
 - 该脚本对 `<job>` 只读，所有产物写入 `--out` 指定的新目录。
 - `--ids` 省略时优先自动挑选 `machine-analysis.json` 中 `faces_detected > 0` 的代表记录（修复后不会混入九宫格物件、猫等非人脸图行）。
-- 对无脸图不会生成空黑“面部细节行”；整图总览与面部细节总览按各自实际行高独立堆叠（产物：`专业精修方案总览.jpg`、`专业精修面部细节总览.jpg`）。
-- 若用户反馈“脸还不够干净”或“磨皮太重了”，根据反馈微调 `blemish/smoothing/even_tone/dodge_burn`（每次步进 0.05–0.1），改入对应方案的 `retouch` 后**必须重新走 `propose` → 发送新 RichMediaCard → 用户确认**流程，不能在用户批准后直接偷改参数跑 `finalize`（方案 SHA256 与 `approval_token` 门禁也会拦截不一致的偷改）。
+- 对无脸图不会生成空黑“面部细节行”；整图总览与面部细节总览按各自实际行高独立堆叠（产物：`专业精修方案总览.jpg`、`专业精修面部细节总览.jpg`）。用图片查看工具（豆包 `Read` / DSH `read_image`）查看后按第 8 步对应客户端渠道发给用户过目。
+- 若用户反馈“脸还不够干净”或“磨皮太重了”，根据反馈微调 `blemish/smoothing/even_tone/dodge_burn`（每次步进 0.05–0.1），改入对应方案的 `retouch` 后**必须重新走 `propose` → 用当前客户端对应渠道展示新效果图（豆包 RichMediaCard / DSH 正文图片链接） → 用户确认**流程，不能在用户批准后直接偷改参数跑 `finalize`（方案 SHA256 与 `approval_token` 门禁也会拦截不一致的偷改）。
